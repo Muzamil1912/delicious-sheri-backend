@@ -4,6 +4,7 @@ const { asId } = require('../utils/ids');
 const { computePrice } = require('../utils/pricing');
 const { notifyVendorOfOrder } = require('../utils/vendorNotify');
 const stripeConnect = require('../services/payments/stripeConnect');
+const { recordCommissionSplit } = require('../services/commissionSplit');
 
 // Called from order.controller.js right after an order is created. Groups
 // the order's vendor-sourced items by vendor, computes each vendor's
@@ -61,9 +62,24 @@ async function trySplitPayment(orderId) {
   });
 
   for (const tp of tpOrders) {
-    if (tp.vendor.stripeConnectedAccountId && stripeConnect.getStripeClient()) {
-      await prisma.thirdPartyOrder.update({ where: { id: tp.id }, data: { splitStatus: 'manual' } });
-      continue;
+    if (tp.vendor.stripeConnectedAccountId && stripeConnect.getStripeClient() && tp.costTotal > 0) {
+      try {
+        const transfer = await stripeConnect.getStripeClient().transfers.create({
+          amount: Math.round(tp.costTotal * 100),
+          currency: (process.env.PAYOUT_CURRENCY || 'pkr').toLowerCase(),
+          destination: tp.vendor.stripeConnectedAccountId,
+          metadata: { orderNumber: tp.order.orderNumber, thirdPartyOrderId: tp.id },
+        });
+        await prisma.thirdPartyOrder.update({
+          where: { id: tp.id },
+          data: { splitStatus: 'completed', stripeTransferId: transfer.id },
+        });
+        continue;
+      } catch (err) {
+        await prisma.vendor.update({ where: { id: tp.vendorId }, data: { ledgerBalance: { increment: tp.costTotal } } });
+        await prisma.thirdPartyOrder.update({ where: { id: tp.id }, data: { splitStatus: 'failed' } });
+        continue;
+      }
     }
     if (tp.vendor.settlementMode === 'khata') {
       await prisma.vendor.update({ where: { id: tp.vendorId }, data: { ledgerBalance: { increment: tp.costTotal } } });
@@ -74,6 +90,8 @@ async function trySplitPayment(orderId) {
       await prisma.thirdPartyOrder.update({ where: { id: tp.id }, data: { splitStatus: 'manual' } });
     }
   }
+
+  await recordCommissionSplit(orderId);
 }
 
 // ---------- Admin ----------

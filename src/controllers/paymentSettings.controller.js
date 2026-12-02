@@ -3,10 +3,22 @@ const prisma = require('../utils/db');
 
 const DEFAULT_METHODS = ['visa', 'mastercard', 'easypaisa', 'jazzcash', 'sadapay', 'paypal', 'payoneer', 'bitcoin'];
 
-// Public — checkout page gets full details to show to customer
+// Public — checkout page gets non-secret details to show to customer
 async function listPublicMethods(req, res, next) {
   try {
-    const configs = await prisma.paymentMethodConfig.findMany({ where: { isEnabled: true } });
+    const configs = await prisma.paymentMethodConfig.findMany({
+      where: { isEnabled: true },
+      select: {
+        method: true,
+        displayName: true,
+        isEnabled: true,
+        isCustom: true,
+        accountTitle: true,
+        accountNumber: true,
+        walletAddress: true,
+        qrImageUrl: true,
+      },
+    });
     res.json({ methods: configs });
   } catch (err) {
     next(err);

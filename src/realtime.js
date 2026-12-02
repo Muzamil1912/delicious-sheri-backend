@@ -18,26 +18,24 @@ const { Server } = require('socket.io');
 
 let io = null;
 
-function initRealtime(httpServer) {
-  const allowedOrigins = [
+function getAllowedOrigins() {
+  const extra = (process.env.EXTRA_CORS_ORIGINS || '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+  return [
     process.env.CUSTOMER_URL,
     process.env.ADMIN_URL,
     process.env.RIDER_URL,
-    process.env.FRONTEND_URL,
-    ...(process.env.EXTRA_CORS_ORIGINS || '').split(',').map((s) => s.trim()),
-    'https://delicious-sheri.web.app',
-    'https://delicious-sheri.firebaseapp.com',
-    'https://delicious-sheri-admin.web.app',
-    'https://delicious-sheri-admin.firebaseapp.com',
-    'https://delicious-sheri-riders.web.app',
-    'https://delicious-sheri-riders.firebaseapp.com',
-    'http://localhost:5173',
-    'http://localhost:5174',
-    'http://localhost:5175',
+    ...extra,
   ].filter(Boolean);
+}
+
+function initRealtime(httpServer) {
+  const allowedOrigins = getAllowedOrigins();
   io = new Server(httpServer, {
     cors: {
-      origin: allowedOrigins,
+      origin: allowedOrigins.length ? allowedOrigins : true,
       credentials: true,
     },
   });
@@ -46,6 +44,16 @@ function initRealtime(httpServer) {
     socket.on('join:admin', () => socket.join('admin'));
     socket.on('join:rider', (riderId) => socket.join(`rider:${riderId}`));
     socket.on('join:order', (orderNumber) => socket.join(`customer:${orderNumber}`));
+    socket.on('join:support', async ({ threadId, accessKey } = {}) => {
+      if (!threadId) return;
+      try {
+        const prisma = require('./utils/db');
+        const thread = await prisma.supportThread.findUnique({ where: { id: String(threadId) } });
+        if (thread && thread.accessKey === accessKey) socket.join(`support:${thread.id}`);
+      } catch (err) {
+        // Ignore a bad join; the REST API still enforces access.
+      }
+    });
 
     // Rider's browser streams its own GPS position while an order is active.
     // Broadcast straight to the admin room — this is what powers the live map.
@@ -75,4 +83,12 @@ function emitToOrderWatchers(orderNumber, event, payload) {
   if (io) io.to(`customer:${orderNumber}`).emit(event, payload);
 }
 
-module.exports = { initRealtime, emitToAdmin, emitToRider, emitToOrderWatchers };
+function emitToSupport(threadId, event, payload) {
+  if (io) io.to(`support:${threadId}`).emit(event, payload);
+}
+
+function emitAll(event, payload) {
+  if (io) io.emit(event, payload);
+}
+
+module.exports = { getAllowedOrigins, initRealtime, emitToAdmin, emitToRider, emitToOrderWatchers, emitToSupport, emitAll };

@@ -62,6 +62,10 @@ model Product {
   weightGrams  Int? // e.g. 500g box — also used for cargo weight-based shipping calc
   externalSku  String? // third-party's own SKU/ID — used to match incoming price-update webhooks
   marginAmount Float? // admin's FIXED profit margin (currency units, not %) for dropshipped items.
+  dropshipCost Float? // supplier fulfillment cost charged per unit
+  fastestDeliveryDays Int?
+  standardDeliveryDays Int?
+  courierCompanyId String? @db.ObjectId
   createdAt    DateTime    @default(now())
   updatedAt    DateTime    @updatedAt
   orderItems   OrderItem[]
@@ -87,13 +91,16 @@ model Order {
   deliveryFee   Float       @default(0)
   discount      Float       @default(0)
   total         Float
-  paymentMethod String // visa | debit_card | easypaisa | jazzcash | sadapay | cod
-  paymentStatus String      @default("pending") // pending | paid | failed | refunded
-  paymentRef    String? // gateway transaction reference
+  paymentMethod  String // visa | debit_card | easypaisa | jazzcash | sadapay | cod | custom wallet slug
+  paymentStatus  String      @default("pending") // pending | paid | failed | refunded
+  paymentRef     String? // gateway transaction reference
+  paymentDetails Json? // sanitized customer-submitted payment details (never raw card/CVC)
   orderStatus   String      @default("received") // received | preparing | out_for_delivery | delivered | cancelled
   brandType     String      @default("bakery") // set from the order's items at checkout — themes the Rider Portal
 
   shippingMethod     String  @default("local_rider") // local_rider | courier — decided at checkout from vendor city vs order city
+  shippingSpeed      String? // express | economy — customer selection at checkout
+  courierCompanyId   String? @db.ObjectId
   courierName        String? // e.g. TCS, Leopards, Trax
   courierTrackingId  String?
   courierStatus      String? // booked | in_transit | delivered
@@ -130,44 +137,24 @@ model OrderItem {
 }
 
 model Banner {
-  id               String   @id @default(auto()) @map("_id") @db.ObjectId
-  title            String
-  subtitle         String?
-  ctaLabel         String? // e.g. "Shop Now"
-  ctaLink          String? // e.g. "/shop"
-  emoji            String   @default("🎉")
-  imageUrl         String?
-  isActive         Boolean  @default(true)
-  sortOrder        Int      @default(0)
-  platform         String?
-  page             String?
-  adSlotName       String?
-  adNetwork        String?
-  adSize           String?
-  width            String?
-  height           String?
-  posX             String?
-  posY             String?
-  destinationUrl   String?
-  adSenseClientId  String?
-  adSenseSlotId    String?
-  adLink           String?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
-}
-
-model SupportTicket {
-  id          String   @id @default(auto()) @map("_id") @db.ObjectId
-  name        String
-  email       String
-  subject     String
-  message     String
-  status      String   @default("open") // open | in_progress | resolved | closed
-  adminReply  String?
-  userId      String?  @db.ObjectId
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  repliedAt   DateTime?
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  title     String
+  subtitle  String?
+  ctaLabel  String? // e.g. "Shop Now"
+  ctaLink   String? // e.g. "/shop"
+  emoji     String   @default("🎉") // placeholder visual; swap for a real imageUrl field if hosting images
+  imageUrl  String?
+  videoUrl  String?
+  mediaType String?  @default("text") // text | image | video
+  page      String?  @default("home") // home | shop | product | cart | checkout | about | contact
+  platform  String?  @default("customer")
+  placement String?  @default("top")
+  width     String?
+  height    String?
+  isActive  Boolean  @default(true)
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 model Vendor {
@@ -183,6 +170,14 @@ model Vendor {
 
   logoUrl                  String? // vendor/brand logo shown next to their products & records
   apiKey                   String? // key WE issue to this vendor so their systems can call our price-update webhook
+  externalApiKey           String? // key the admin saves to call the supplier's catalog API
+  catalogUrl               String? // supplier product-feed URL used by Pull Products
+  website                  String?
+  supplierKind             String?   @default("dropship") // dropship | courier | local
+  connectionStatus         String?   @default("disconnected") // disconnected | connected
+  directorySlug            String?
+  expressDays              Int?
+  standardDays             Int?
   webhookUrl               String? // THEIR endpoint — we POST order/shipping details here on checkout
   stripeConnectedAccountId String? // Stripe Connect account id — enables automated split payments (needs a real Stripe account)
   payoutEmail              String? // fallback payout contact if not using Stripe Connect
@@ -197,8 +192,13 @@ model VendorImportItem {
   externalSku String
   name        String
   imageUrl    String?
+  description String?
   costPrice   Float
-  status      String   @default("fetched") // fetched | imported
+  shippingCost Float? @default(0)
+  marginAmount Float? @default(0)
+  fastestDeliveryDays Int?
+  standardDeliveryDays Int?
+  status      String   @default("fetched") // fetched | approved | rejected
   productId   String?  @db.ObjectId // set once imported into the real Product catalog
   createdAt   DateTime @default(now())
 }
@@ -296,9 +296,69 @@ model Payout {
   amount            Float
   bankAccountTitle  String
   bankAccountNumber String
-  status            String   @default("pending") // pending | completed | failed
+  status            String   @default("pending") // pending | approved | submitted_to_bank | cleared | failed | rejected
+  source            String?  @default("sales") // sales | commission
+  bankReference     String?
+  statusLog         String? // JSON array of { at, status, note }
+  note              String?
+  approvedAt        DateTime?
+  clearedAt         DateTime?
+  createdAt         DateTime @default(now())
+}
+
+model CommissionEntry {
+  id                String   @id @default(auto()) @map("_id") @db.ObjectId
+  orderId           String   @unique @db.ObjectId
+  orderNumber       String
+  supplierShare     Float    @default(0)
+  riderShare        Float    @default(0)
+  platformShare     Float    @default(0)
+  riderId           String?  @db.ObjectId
+  riderCreditStatus String   @default("pending") // pending | credited | none
   note              String?
   createdAt         DateTime @default(now())
+}
+
+model CourierCompany {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  name          String
+  kind          String   @default("distant") // local | distant
+  city          String?
+  trackingUrlTemplate String?
+  expressFee    Float    @default(0)
+  economyFee    Float    @default(0)
+  expressDays   Int      @default(1)
+  standardDays  Int      @default(5)
+  isActive      Boolean  @default(true)
+  isAuthorized  Boolean  @default(false)
+  notes         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+model SupportThread {
+  id         String           @id @default(auto()) @map("_id") @db.ObjectId
+  channel    String // customer | rider
+  subject    String
+  status     String           @default("open") // open | closed
+  guestName  String?
+  guestEmail String?
+  userId     String?          @db.ObjectId
+  riderId    String?          @db.ObjectId
+  accessKey  String
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+  messages   SupportMessage[]
+}
+
+model SupportMessage {
+  id         String        @id @default(auto()) @map("_id") @db.ObjectId
+  thread     SupportThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  threadId   String        @db.ObjectId
+  senderRole String // customer | rider | admin
+  senderName String
+  body       String
+  createdAt  DateTime      @default(now())
 }
 
 model PlatformSetting {

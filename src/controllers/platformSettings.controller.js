@@ -1,13 +1,15 @@
 const { z } = require('zod');
 const prisma = require('../utils/db');
 
+async function getOrCreateSettings() {
+  const existing = await prisma.platformSetting.findFirst();
+  if (existing) return existing;
+  return prisma.platformSetting.create({ data: { assignmentMode: 'manual' } });
+}
+
 async function getSettings(req, res, next) {
   try {
-    const settings = await prisma.platformSetting.upsert({
-      where: { id: "1" },
-      update: {},
-      create: { id: "1" },
-    });
+    const settings = await getOrCreateSettings();
     res.json({ settings });
   } catch (err) {
     next(err);
@@ -19,10 +21,10 @@ const updateSchema = z.object({ assignmentMode: z.enum(['auto', 'manual']) });
 async function updateSettings(req, res, next) {
   try {
     const data = updateSchema.parse(req.body);
-    const settings = await prisma.platformSetting.upsert({
-      where: { id: "1" },
-      update: data,
-      create: { id: "1", ...data },
+    const existing = await getOrCreateSettings();
+    const settings = await prisma.platformSetting.update({
+      where: { id: existing.id },
+      data,
     });
     res.json({ settings });
   } catch (err) {

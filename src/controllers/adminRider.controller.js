@@ -12,8 +12,8 @@ async function generateInviteLink(req, res, next) {
     const token = crypto.randomBytes(16).toString('hex');
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
     await prisma.riderInvite.create({ data: { token, expiresAt, label: req.body.label || null } });
-    const riderBase = (process.env.RIDER_URL || 'https://delicious-sheri-riders.web.app').replace(/\/$/, '');
-    const link = `${riderBase}/register/${token}`;
+    const riderBaseUrl = (process.env.RIDER_URL || 'http://localhost:5175').replace(/\/$/, '');
+    const link = `${riderBaseUrl}/register/${token}`;
     res.status(201).json({ link, token, expiresAt });
   } catch (err) {
     next(err);
@@ -78,6 +78,8 @@ async function assignRider(req, res, next) {
       data: { riderId, orderStatus: 'out_for_delivery' },
     });
     emitToRider(riderId, 'order:assigned', { orderId: order.id, orderNumber: order.orderNumber });
+    const { creditRiderShare } = require('../services/commissionSplit');
+    creditRiderShare(order.id, riderId).catch(() => {});
     res.json({ order });
   } catch (err) {
     if (err.name === 'ZodError') return res.status(400).json({ error: err.errors[0].message });

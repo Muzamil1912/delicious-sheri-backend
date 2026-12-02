@@ -1,14 +1,14 @@
 const router = require('express').Router();
 const ctrl = require('../controllers/support.controller');
-const { attachUserIfPresent, requireCustomer } = require('../middleware/customerAuth.middleware');
 const { requireAdmin } = require('../middleware/adminAuth.middleware');
 
-router.post('/', attachUserIfPresent, ctrl.createTicket);
-router.get('/mine', attachUserIfPresent, requireCustomer, ctrl.listMyTickets);
+router.post('/threads', ctrl.openThread);
+router.get('/threads/mine', ctrl.listMine);
+router.get('/threads/:id', ctrl.getThread);
+router.post('/threads/:id/messages', ctrl.postMessage);
 
-router.get('/admin/all', requireAdmin, ctrl.adminListTickets);
-router.patch('/admin/:id/reply', requireAdmin, ctrl.adminReplyTicket);
-router.patch('/admin/:id/status', requireAdmin, ctrl.adminUpdateTicketStatus);
-router.delete('/admin/:id', requireAdmin, ctrl.adminDeleteTicket);
+router.get('/admin/threads', requireAdmin, ctrl.adminList);
+router.post('/admin/threads/:id/messages', requireAdmin, ctrl.postMessage);
+router.patch('/admin/threads/:id/close', requireAdmin, ctrl.closeThread);
 
 module.exports = router;

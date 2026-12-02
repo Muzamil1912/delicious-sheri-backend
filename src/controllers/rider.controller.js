@@ -1,7 +1,6 @@
 const bcrypt = require('bcryptjs');
 const { z } = require('zod');
 const prisma = require('../utils/db');
-const { authCookieOptions } = require('../utils/cookies');
 const { asId } = require('../utils/ids');
 const { signToken } = require('../utils/jwt');
 const { emitToAdmin, emitToOrderWatchers } = require('../realtime');
@@ -63,6 +62,15 @@ async function checkStatus(req, res, next) {
 // ---------- Login (only possible once approved + password issued) ----------
 const loginSchema = z.object({ phone: z.string(), password: z.string() });
 
+function riderCookieOpts(req) {
+  const secure = process.env.NODE_ENV === 'production' || req.secure || req.headers['x-forwarded-proto'] === 'https';
+  return {
+    httpOnly: true,
+    sameSite: secure ? 'none' : 'lax',
+    secure,
+  };
+}
+
 async function login(req, res, next) {
   try {
     const data = loginSchema.parse(req.body);
@@ -74,7 +82,10 @@ async function login(req, res, next) {
     if (!match) return res.status(401).json({ error: 'Invalid credentials.' });
 
     const token = signToken({ id: rider.id, phone: rider.phone, role: 'rider' }, '24h');
-    res.cookie('ds_rider_token', token, authCookieOptions(24 * 60 * 60 * 1000));
+    res.cookie('ds_rider_token', token, {
+      ...riderCookieOpts(req),
+      maxAge: 24 * 60 * 60 * 1000,
+    });
     res.json({ rider: { id: rider.id, fullName: rider.fullName }, token });
   } catch (err) {
     if (err.name === 'ZodError') return res.status(400).json({ error: err.errors[0].message });
@@ -83,7 +94,7 @@ async function login(req, res, next) {
 }
 
 function logout(req, res) {
-  res.clearCookie('ds_rider_token', authCookieOptions());
+  res.clearCookie('ds_rider_token', riderCookieOpts(req));
   res.json({ ok: true });
 }
 
@@ -490,8 +501,8 @@ async function rejectAtDoorstep(req, res, next) {
 const sosSchema = z.object({
   lat: z.number().optional(),
   lng: z.number().optional(),
-  voiceNoteUrl: z.string().optional(), // base64 audio blob for demo — see storage note above
-  orderId: z.number().int().optional(),
+  voiceNoteUrl: z.string().optional().nullable(), // base64 audio blob for demo — see storage note above
+  orderId: z.string().optional().nullable(),
 });
 
 async function triggerSOS(req, res, next) {

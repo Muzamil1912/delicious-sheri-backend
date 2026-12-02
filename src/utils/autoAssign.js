@@ -9,7 +9,7 @@ const { emitToRider } = require('../realtime');
 // (e.g. comparing rider.lastLat/lastLng to a geocoded order address) if you
 // need genuine nearest-rider logic later.
 async function tryAutoAssign(orderId) {
-  const settings = await prisma.platformSetting.findUnique({ where: { id: 1 } });
+  const settings = await prisma.platformSetting.findFirst();
   if (!settings || settings.assignmentMode !== 'auto') return null;
 
   const onlineRiders = await prisma.rider.findMany({ where: { status: 'approved', isOnline: true } });
@@ -27,6 +27,8 @@ async function tryAutoAssign(orderId) {
     data: { riderId: freeRider.id, orderStatus: 'out_for_delivery' },
   });
   emitToRider(freeRider.id, 'order:assigned', { orderId: order.id, orderNumber: order.orderNumber, autoAssigned: true });
+  const { creditRiderShare } = require('./commissionSplit');
+  creditRiderShare(order.id, freeRider.id).catch(() => {});
   return freeRider;
 }
 

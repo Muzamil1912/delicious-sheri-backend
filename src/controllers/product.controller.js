@@ -5,7 +5,7 @@ const { computePrice } = require('../utils/pricing');
 
 // ---------- Public ----------
 function sanitizePublicProduct(product) {
-  const { costPrice, marginAmount, vendor, ...rest } = product;
+  const { costPrice, marginAmount, dropshipCost, vendor, ...rest } = product;
   return {
     ...rest,
     vendor: vendor ? { name: vendor.name, logoUrl: vendor.logoUrl } : null,
@@ -18,7 +18,6 @@ async function listProducts(req, res, next) {
     const where = { isActive: true };
     if (category) where.category = { slug: category };
     if (featured === 'true') where.isFeatured = true;
-    // Prisma MongoDB supports contains but not mode:'insensitive'
     if (search) where.name = { contains: search };
     if (brand) where.brandType = brand;
 
@@ -82,6 +81,8 @@ function slugify(name) {
 async function createProduct(req, res, next) {
   try {
     const data = productSchema.parse(req.body);
+    if (!data.categoryId) data.categoryId = null;
+    if (!data.vendorId) data.vendorId = null;
     const slug = slugify(data.name);
     if (data.costPrice != null && data.marginAmount != null) {
       data.price = computePrice(data.costPrice, data.marginAmount, data.price);
@@ -96,8 +97,10 @@ async function createProduct(req, res, next) {
 
 async function updateProduct(req, res, next) {
   try {
-    const id = req.params.id;
+    const id = asId(req.params.id);
     const data = productSchema.partial().parse(req.body);
+    if (data.categoryId === '') data.categoryId = null;
+    if (data.vendorId === '') data.vendorId = null;
     if (data.name) data.slug = slugify(data.name);
 
     if (data.costPrice !== undefined || data.marginAmount !== undefined) {
@@ -119,7 +122,7 @@ async function updateProduct(req, res, next) {
 
 async function deleteProduct(req, res, next) {
   try {
-    const id = req.params.id;
+    const id = asId(req.params.id);
     await prisma.product.update({ where: { id }, data: { isActive: false } });
     res.json({ ok: true });
   } catch (err) {
@@ -129,7 +132,7 @@ async function deleteProduct(req, res, next) {
 
 async function hardDeleteProduct(req, res, next) {
   try {
-    const id = req.params.id;
+    const id = asId(req.params.id);
     await prisma.product.delete({ where: { id } });
     res.json({ ok: true });
   } catch (err) {
@@ -140,7 +143,7 @@ async function hardDeleteProduct(req, res, next) {
 async function adminListProducts(req, res, next) {
   try {
     const products = await prisma.product.findMany({
-      include: { category: true },
+      include: { category: true, vendor: true },
       orderBy: { createdAt: 'desc' },
     });
     res.json({ products });

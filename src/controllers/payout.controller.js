@@ -2,6 +2,9 @@ const { z } = require('zod');
 const prisma = require('../utils/db');
 const { creditWallet } = require('../utils/wallet');
 const { asId } = require('../utils/ids');
+const { emitToAdmin } = require('../realtime');
+const { submitToBank } = require('../services/payments/bankPayout');
+const { commissionSummary } = require('../services/commissionSplit');
 
 // "Held Balance" is computed, not stored — it's every paid order's total,
 // minus whatever's already been refunded, minus whatever's already been
@@ -14,7 +17,10 @@ async function getHeldBalance(req, res, next) {
       _sum: { total: true },
     });
     const completedPayouts = await prisma.payout.aggregate({
-      where: { status: 'completed' },
+      where: {
+        status: { in: ['completed', 'cleared'] },
+        NOT: { source: 'commission' },
+      },
       _sum: { amount: true },
     });
     const grossHeld = paidOrders._sum.total || 0;
@@ -53,6 +59,7 @@ const withdrawSchema = z.object({
   amount: z.number().positive(),
   bankAccountTitle: z.string().min(2),
   bankAccountNumber: z.string().min(4),
+  source: z.enum(['sales', 'commission']).optional(),
 });
 
 // Records a withdrawal request against the held balance. IMPORTANT: this does
@@ -65,7 +72,29 @@ const withdrawSchema = z.object({
 async function requestWithdrawal(req, res, next) {
   try {
     const data = withdrawSchema.parse(req.body);
-    const payout = await prisma.payout.create({ data: { ...data, status: 'pending' } });
+    const source = data.source || 'sales';
+    if (source === 'commission') {
+      const summary = await commissionSummary();
+      const pending = await prisma.payout.aggregate({
+        where: { source: 'commission', status: 'pending' },
+        _sum: { amount: true },
+      });
+      const available = summary.available - (pending._sum.amount || 0);
+      if (data.amount > available) {
+        return res.status(400).json({ error: `Commission available to withdraw is Rs ${available.toFixed(0)}.` });
+      }
+    }
+    const payout = await prisma.payout.create({
+      data: {
+        amount: data.amount,
+        bankAccountTitle: data.bankAccountTitle,
+        bankAccountNumber: data.bankAccountNumber,
+        source,
+        status: 'pending',
+        statusLog: JSON.stringify([{ at: new Date().toISOString(), status: 'pending', note: 'Withdrawal requested.' }]),
+      },
+    });
+    emitToAdmin('payout:updated', { payout });
     res.status(201).json({ payout });
   } catch (err) {
     if (err.name === 'ZodError') return res.status(400).json({ error: err.errors[0].message });
@@ -85,11 +114,62 @@ async function listPayouts(req, res, next) {
 async function markPayoutCompleted(req, res, next) {
   try {
     const id = asId(req.params.id);
-    const payout = await prisma.payout.update({ where: { id }, data: { status: 'completed' } });
+    const payout = await prisma.payout.update({
+      where: { id },
+      data: { status: 'cleared', clearedAt: new Date() },
+    });
+    emitToAdmin('payout:updated', { payout });
     res.json({ payout });
   } catch (err) {
     next(err);
   }
 }
 
-module.exports = { getHeldBalance, refundOrder, requestWithdrawal, listPayouts, markPayoutCompleted };
+async function approvePayout(req, res, next) {
+  try {
+    const id = asId(req.params.id);
+    const existing = await prisma.payout.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Withdrawal not found.' });
+    if (existing.status !== 'pending') return res.status(400).json({ error: 'Only a pending withdrawal can be approved.' });
+
+    const bank = await submitToBank(existing);
+    const payout = await prisma.payout.update({
+      where: { id },
+      data: {
+        status: bank.status,
+        bankReference: bank.bankReference,
+        statusLog: bank.statusLog,
+        approvedAt: new Date(),
+        clearedAt: bank.clearedAt || null,
+        note: bank.error || null,
+      },
+    });
+    emitToAdmin('payout:updated', { payout });
+    res.json({ payout });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getCommission(req, res, next) {
+  try {
+    const summary = await commissionSummary();
+    const payouts = await prisma.payout.findMany({
+      where: { source: 'commission' },
+      orderBy: { createdAt: 'desc' },
+    });
+    res.json({ ...summary, payouts });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = {
+  getHeldBalance,
+  refundOrder,
+  requestWithdrawal,
+  listPayouts,
+  markPayoutCompleted,
+  approvePayout,
+  getCommission,
+};

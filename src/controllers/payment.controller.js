@@ -51,8 +51,21 @@ async function initiatePayment(req, res, next) {
       case 'cod':
         return res.json({ type: 'cod', message: 'Cash on delivery — no online payment needed.' });
 
-      default:
+      default: {
+        const config = await prisma.paymentMethodConfig.findUnique({ where: { method: order.paymentMethod } });
+        if (config && config.isEnabled && config.isCustom) {
+          return res.json({
+            type: 'manual_wallet',
+            method: config.method,
+            displayName: config.displayName || config.method,
+            accountTitle: config.accountTitle,
+            accountNumber: config.accountNumber,
+            qrImageUrl: config.qrImageUrl,
+            message: 'Custom wallet payment details recorded.',
+          });
+        }
         return res.status(400).json({ error: 'Unsupported payment method.' });
+      }
     }
   } catch (err) {
     next(err);

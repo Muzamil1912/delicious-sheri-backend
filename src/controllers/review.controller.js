@@ -1,41 +1,35 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../utils/db');
+const { asId } = require('../utils/ids');
+const { emitToAdmin, emitAll } = require('../realtime');
 
 // Customer: Submit a new review
 exports.addReview = async (req, res) => {
   try {
     const { productId, rating, comment, user_info, images } = req.body;
-    
-    console.log("RECEIVED REVIEW DATA:", { productId, rating, comment, user_info, images });
 
     const newReview = await prisma.review.create({
       data: {
-        productId: productId || "",
+        productId: asId(productId) || '',
         rating: Number(rating) || 5,
-        comment: comment || "",
+        comment: comment || '',
         user_info: user_info || {},
-        images: images || [],
-        status: 'pending'
-      }
+        images: Array.isArray(images) ? images : [],
+        status: 'pending',
+      },
     });
 
-    // Real-time: Emit socket event so Admin Panel sees it instantly without refreshing
-    const io = req.app.get('io');
-    if (io) {
-      io.emit('newReviewPending', newReview);
-    }
-    
-    res.status(201).json({ 
-      success: true, 
+    emitToAdmin('newReviewPending', newReview);
+
+    res.status(201).json({
+      success: true,
       message: 'Your review has been submitted successfully and will be visible after admin approval.',
-      newReview
+      newReview,
     });
   } catch (error) {
-    console.error("DETAILED REVIEW ERROR:", error);
-    res.status(500).json({ 
-      success: false, 
+    console.error('DETAILED REVIEW ERROR:', error);
+    res.status(500).json({
+      success: false,
       message: error.message || 'Server error occurred',
-      detailedError: JSON.stringify(error, Object.getOwnPropertyNames(error))
     });
   }
 };
@@ -44,11 +38,12 @@ exports.addReview = async (req, res) => {
 exports.getPendingReviews = async (req, res) => {
   try {
     const pendingReviews = await prisma.review.findMany({
-      where: { status: 'pending' }
+      where: { status: 'pending' },
+      orderBy: { createdAt: 'desc' },
     });
     res.status(200).json({ success: true, pendingReviews });
   } catch (error) {
-    console.error("Error fetching pending reviews:", error);
+    console.error('Error fetching pending reviews:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -56,21 +51,17 @@ exports.getPendingReviews = async (req, res) => {
 // Admin: Approve a pending review
 exports.approveReview = async (req, res) => {
   try {
-    const { id } = req.params;
+    const id = asId(req.params.id);
     const updatedReview = await prisma.review.update({
       where: { id },
-      data: { status: 'approved' }
+      data: { status: 'approved' },
     });
 
-    // Real-time: Emit socket event so Customer Web shows it instantly without refreshing
-    const io = req.app.get('io');
-    if (io) {
-      io.emit('reviewApproved', updatedReview);
-    }
-    
+    emitAll('reviewApproved', updatedReview);
+
     res.status(200).json({ success: true, message: 'Review approved successfully.', updatedReview });
   } catch (error) {
-    console.error("Error approving review:", error);
+    console.error('Error approving review:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -78,20 +69,16 @@ exports.approveReview = async (req, res) => {
 // Admin: Delete a review
 exports.deleteReview = async (req, res) => {
   try {
-    const { id } = req.params;
-    const deletedReview = await prisma.review.delete({
-      where: { id }
+    const id = asId(req.params.id);
+    await prisma.review.delete({
+      where: { id },
     });
 
-    // Real-time: Emit socket event so Customer Web removes it instantly without refreshing
-    const io = req.app.get('io');
-    if (io) {
-      io.emit('reviewDeleted', id);
-    }
+    emitAll('reviewDeleted', id);
 
     res.status(200).json({ success: true, message: 'Review deleted successfully.' });
   } catch (error) {
-    console.error("Error deleting review:", error);
+    console.error('Error deleting review:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -99,17 +86,17 @@ exports.deleteReview = async (req, res) => {
 // Customer: Get approved reviews for a specific product
 exports.getProductReviews = async (req, res) => {
   try {
-    const { productId } = req.params;
+    const productId = asId(req.params.productId);
     const reviews = await prisma.review.findMany({
-      where: { 
-        productId: productId,
-        status: 'approved' 
+      where: {
+        productId,
+        status: 'approved',
       },
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
     });
     res.status(200).json({ success: true, reviews });
   } catch (error) {
-    console.error("Error fetching product reviews:", error);
+    console.error('Error fetching product reviews:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };

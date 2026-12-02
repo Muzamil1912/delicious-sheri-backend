@@ -1,21 +1,18 @@
-const router = require('express').Router({ mergeParams: true });
+const router = require('express').Router();
 const ctrl = require('../controllers/banner.controller');
 const { requireAdmin } = require('../middleware/adminAuth.middleware');
 
-// Public — storefront hero rotator polls this (mounted at /api/banners)
-// Admin list — when mounted at /api/admin/banners, GET / must return all banners
-router.get('/', (req, res, next) => {
-  if (req.baseUrl && req.baseUrl.includes('/admin/')) {
-    return requireAdmin(req, res, () => ctrl.adminListBanners(req, res, next));
-  }
-  return ctrl.listActiveBanners(req, res, next);
-});
+// Public — storefront hero rotator polls this
+router.get('/', ctrl.listActiveBanners);
 
 // Admin — Create new banner / ad slot
 router.post('/', requireAdmin, ctrl.createBanner);
 
-// Admin — Get all banners for management (explicit path kept for compatibility)
+// Admin — Get all banners for management
 router.get('/admin/all', requireAdmin, ctrl.adminListBanners);
+
+router.get('/manage', requireAdmin, ctrl.adminListBanners);
+router.post('/reorder', requireAdmin, ctrl.reorderBanners);
 
 // Admin — Update banner details
 router.put('/:id', requireAdmin, ctrl.updateBanner);
