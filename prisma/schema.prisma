@@ -117,6 +117,14 @@ model Order {
   deliveryCode           String // 4-digit code the customer gives the rider at the door
   deliveryCodeVerifiedAt DateTime?
   deliveryCodeResendCount Int                @default(0)
+  trackingHistory        Json? // array of { id, stage, label, note, location, lat, lng, timestamp, actor }
+  currentLocationLabel   String?
+  currentLat             Float?
+  currentLng             Float?
+  destLat                Float?
+  destLng                Float?
+  etaText                String?
+  customerConfirmedDeliveryAt DateTime?
   createdAt              DateTime            @default(now())
   updatedAt              DateTime            @updatedAt
   cryptoTransactions     CryptoTransaction[]
@@ -362,8 +370,12 @@ model SupportMessage {
 }
 
 model PlatformSetting {
-  id             String @id @default(auto()) @map("_id") @db.ObjectId
-  assignmentMode String @default("manual") // auto | manual — order → rider dispatch mode
+  id             String  @id @default(auto()) @map("_id") @db.ObjectId
+  assignmentMode String  @default("manual") // auto | manual — order → rider dispatch mode
+  couriersSeeded Boolean @default(false)
+  defaultLocalFee Float  @default(200)
+  cargoBaseFee   Float   @default(150)
+  cargoRatePerKg Float   @default(120)
 }
 
 model Rider {
@@ -422,4 +434,146 @@ model Review {
   images    String[]
   status    String   @default("pending")
   createdAt DateTime @default(now())
+}
+
+// ---------- Unified Nova Coin (Nexvora) Models ----------
+
+model NovaConfig {
+  id                       String   @id @default(auto()) @map("_id") @db.ObjectId
+  key                      String   @unique @default("main")
+  coinName                 String   @default("Nexvora")
+  coinSymbol               String   @default("NVX")
+  coinValueUsd             Float    @default(0.10)
+  coinValuePkr             Float    @default(28.0)
+  miningRatePerMin         Float    @default(0.002)
+  adBoostMultiplier        Float    @default(2.5)
+  adCostPerMinuteUsd       Float    @default(0.015)
+  adUserSharePercent       Float    @default(60)
+  estimatedSessionMinutes  Int      @default(60)
+  maxBackgroundHours       Float    @default(24)
+  basicMiningEnabled       Boolean  @default(true)
+  adMiningEnabled          Boolean  @default(true)
+  minWithdrawal            Float    @default(50)
+  withdrawFee              Float    @default(0)
+  platformAdRevenueUsd     Float    @default(0)
+  platformAdDistributedUsd Float    @default(0)
+  platformAdRetainedUsd    Float    @default(0)
+  externalWallets          Json?
+  boostPackages            Json?
+  updatedAt                DateTime @updatedAt
+}
+
+model NovaAccount {
+  id                    String   @id @default(auto()) @map("_id") @db.ObjectId
+  email                 String   @unique
+  firebaseUid           String?
+  dsUserId              String?
+  name                  String
+  walletAddress         String   @unique
+  referralCode          String   @unique
+  referredBy            String?
+  balance               Float    @default(0)
+  linkBalance           Float    @default(0)
+  cashBalance           Float    @default(0)
+  miningEarnings        Float    @default(0)
+  adEarningsNvx         Float    @default(0)
+  adRevenueGeneratedUsd Float    @default(0)
+  referralEarnings      Float    @default(0)
+  hashrate              Float    @default(1.0)
+  isWalletActive        Boolean  @default(false)
+  attachedWallet        Json?
+  activeBoosts          Json?
+  adMiningOptIn         Boolean  @default(false)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+}
+
+model NovaMiningSession {
+  id                 String    @id @default(auto()) @map("_id") @db.ObjectId
+  accountId          String    @unique @db.ObjectId
+  isActive           Boolean   @default(false)
+  adSupported        Boolean   @default(false)
+  startTime          DateTime  @default(now())
+  lastSyncedAt       DateTime  @default(now())
+  endTime            DateTime?
+  accumulatedReward  Float     @default(0)
+  adBonusReward      Float     @default(0)
+  adImpressions      Int       @default(0)
+  adRevenueUsd       Float     @default(0)
+  totalActiveSeconds Int       @default(0)
+  updatedAt          DateTime  @updatedAt
+}
+
+model NovaTransaction {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  accountId    String?  @db.ObjectId
+  accountEmail String?
+  accountName  String?
+  type         String // mining | ad_reward | ad_payout | ad_retain | admin_credit | admin_debit | transfer | deposit | withdraw | purchase | survey_reward | store_spend
+  amount       Float
+  currency     String   @default("NVX")
+  usdValue     Float    @default(0)
+  status       String   @default("completed") // completed | pending | approved | rejected
+  recipient    String?
+  source       String?
+  destination  String?
+  txHash       String?
+  note         String?
+  meta         Json?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+model NovaHardwareProduct {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  name        String
+  description String?
+  price       Float
+  hashrate    String
+  hashrateVal Float    @default(1)
+  imageUrl    String?
+  icon        String?
+  color       String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+}
+
+model NovaAd {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  title         String
+  network       String?  @default("Third-Party Sponsor")
+  imageUrl      String?
+  targetUrl     String?
+  code          String?
+  displayPages  Json?
+  position      String   @default("top") // top | floating | middle | coin | background
+  cpmRateUsd    Float    @default(2.5)
+  costPerMinUsd Float    @default(0.015)
+  width         String?  @default("100%")
+  height        String?  @default("auto")
+  impressions   Int      @default(0)
+  clicks        Int      @default(0)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+}
+
+model NovaSurvey {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  title       String
+  description String?
+  reward      Float    @default(0.1)
+  externalUrl String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+}
+
+model NovaSurveyResponse {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  surveyId     String   @db.ObjectId
+  accountId    String   @db.ObjectId
+  accountEmail String
+  accountName  String
+  response     String
+  reward       Float
+  createdAt    DateTime @default(now())
 }

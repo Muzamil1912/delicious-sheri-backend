@@ -259,6 +259,24 @@ async function updateLocation(req, res, next) {
     const { lat, lng } = req.body;
     await prisma.rider.update({ where: { id: req.rider.id }, data: { lastLat: lat, lastLng: lng, lastLocationAt: new Date(), isOnline: true } });
     emitToAdmin('rider:location', { riderId: req.rider.id, lat, lng, at: Date.now() });
+
+    const activeOrder = await prisma.order.findFirst({
+      where: { riderId: req.rider.id, orderStatus: { in: ['preparing', 'out_for_delivery'] } },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (activeOrder) {
+      await prisma.order.update({
+        where: { id: activeOrder.id },
+        data: { currentLat: lat, currentLng: lng },
+      });
+      emitToOrderWatchers(activeOrder.orderNumber, 'order:location-updated', {
+        lat,
+        lng,
+        riderId: req.rider.id,
+        at: Date.now(),
+      });
+    }
+
     res.json({ ok: true });
   } catch (err) {
     next(err);
@@ -315,9 +333,39 @@ async function rejectOrder(req, res, next) {
 async function markArrived(req, res, next) {
   try {
     const orderId = asId(req.params.orderId);
-    const order = await prisma.order.update({ where: { id: orderId }, data: { riderArrivedAt: new Date() } });
+    const existing = await prisma.order.findUnique({ where: { id: orderId } });
+    if (!existing) return res.status(404).json({ error: 'Order not found.' });
+
+    const history = Array.isArray(existing.trackingHistory) ? [...existing.trackingHistory] : [];
+    const arrivedEvent = {
+      id: `${Date.now()}-arrived`,
+      stage: 'arrived_at_doorstep',
+      label: 'Rider Arrived at Doorstep',
+      note: 'Delivery rider has arrived at your doorstep.',
+      location: `${existing.shippingAddress}, ${existing.city}`,
+      lat: existing.destLat ?? existing.currentLat ?? null,
+      lng: existing.destLng ?? existing.currentLng ?? null,
+      timestamp: new Date().toISOString(),
+      actor: 'rider',
+    };
+    history.push(arrivedEvent);
+
+    const order = await prisma.order.update({
+      where: { id: orderId },
+      data: {
+        riderArrivedAt: new Date(),
+        trackingHistory: history,
+        currentLocationLabel: arrivedEvent.location,
+        etaText: 'Arrived at doorstep',
+      },
+    });
     emitToAdmin('order:status-changed', { orderId: order.id, orderNumber: order.orderNumber, event: 'rider-arrived' });
-    emitToOrderWatchers(order.orderNumber, 'order:status-changed', { orderStatus: order.orderStatus, riderArrived: true });
+    emitToOrderWatchers(order.orderNumber, 'order:status-changed', {
+      orderStatus: order.orderStatus,
+      riderArrived: true,
+      etaText: 'Arrived at doorstep',
+      trackingHistory: history,
+    });
     res.json({ order });
   } catch (err) {
     next(err);

@@ -23,12 +23,24 @@ function getAllowedOrigins() {
     .split(',')
     .map((origin) => origin.trim())
     .filter(Boolean);
-  return [
+  return Array.from(new Set([
     process.env.CUSTOMER_URL,
     process.env.ADMIN_URL,
     process.env.RIDER_URL,
+    'https://nova-coin-d74c9.web.app',
+    'https://nova-coin-d74c9.firebaseapp.com',
+    'https://delicious-sheri.web.app',
+    'https://delicious-sheri.firebaseapp.com',
+    'https://delicious-sheri-admin.web.app',
+    'https://delicious-sheri-admin.firebaseapp.com',
+    'https://delicious-sheri-riders.web.app',
+    'https://delicious-sheri-riders.firebaseapp.com',
+    'http://localhost:3000',
+    'http://localhost:5173',
+    'http://localhost:5174',
+    'http://localhost:5175',
     ...extra,
-  ].filter(Boolean);
+  ].filter(Boolean)));
 }
 
 function initRealtime(httpServer) {
@@ -44,6 +56,7 @@ function initRealtime(httpServer) {
     socket.on('join:admin', () => socket.join('admin'));
     socket.on('join:rider', (riderId) => socket.join(`rider:${riderId}`));
     socket.on('join:order', (orderNumber) => socket.join(`customer:${orderNumber}`));
+    socket.on('join:nova', (accountId) => { if (accountId) socket.join(`nova:${accountId}`); });
     socket.on('join:support', async ({ threadId, accessKey } = {}) => {
       if (!threadId) return;
       try {
@@ -87,8 +100,12 @@ function emitToSupport(threadId, event, payload) {
   if (io) io.to(`support:${threadId}`).emit(event, payload);
 }
 
+function emitToNovaAccount(accountId, event, payload) {
+  if (io && accountId) io.to(`nova:${accountId}`).emit(event, payload);
+}
+
 function emitAll(event, payload) {
   if (io) io.emit(event, payload);
 }
 
-module.exports = { getAllowedOrigins, initRealtime, emitToAdmin, emitToRider, emitToOrderWatchers, emitToSupport, emitAll };
+module.exports = { getAllowedOrigins, initRealtime, emitToAdmin, emitToRider, emitToOrderWatchers, emitToSupport, emitToNovaAccount, emitAll };

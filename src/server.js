@@ -29,6 +29,8 @@ const aliexpressRoutes = require('./routes/aliexpress.routes');
 const supplierRoutes = require('./routes/supplier.routes');
 const courierRoutes = require('./routes/courier.routes');
 const supportRoutes = require('./routes/support.routes');
+const novaRoutes = require('./routes/nova.routes');
+const adminNovaRoutes = require('./routes/adminNova.routes');
 
 const { errorHandler, notFound } = require('./middleware/error.middleware');
 const { getAllowedOrigins, initRealtime } = require('./realtime');
@@ -51,7 +53,7 @@ app.use(express.json({ limit: '15mb' }));
 app.use(cookieParser());
 app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
 
-const generalLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 300 });
+const generalLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 3000 });
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 100000 });
 app.use(generalLimiter);
 
@@ -87,6 +89,8 @@ app.use('/api/support', supportRoutes);
 app.use('/api/delivery-boy', deliveryBoyRoutes);
 app.use('/api/vendor', vendorRoutes);
 app.use('/api/vendor-import', vendorImportRoutes);
+app.use('/api/nova', novaRoutes);
+app.use('/api/admin/nova', authLimiter, adminNovaRoutes);
 
 app.use(notFound);
 app.use(errorHandler);

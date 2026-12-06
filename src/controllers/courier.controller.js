@@ -8,10 +8,31 @@ const DEFAULTS = [
   { name: 'Leopards Courier', kind: 'distant', city: 'Lahore', expressFee: 850, economyFee: 400, expressDays: 2, standardDays: 6, isAuthorized: true, trackingUrlTemplate: 'https://www.leopardscourier.com/tracking?id={trackingId}' },
 ];
 
+async function getOrCreatePlatformSetting() {
+  let setting = await prisma.platformSetting.findFirst();
+  if (!setting) {
+    setting = await prisma.platformSetting.create({
+      data: {
+        assignmentMode: 'manual',
+        couriersSeeded: false,
+        defaultLocalFee: 200,
+        cargoBaseFee: 150,
+        cargoRatePerKg: 120,
+      },
+    });
+  }
+  return setting;
+}
+
 async function ensureDefaults() {
+  const setting = await getOrCreatePlatformSetting();
+  if (setting.couriersSeeded) return;
+
   const count = await prisma.courierCompany.count();
-  if (count > 0) return;
-  await prisma.courierCompany.createMany({ data: DEFAULTS.map((row) => ({ ...row, isActive: true })) });
+  if (count === 0) {
+    await prisma.courierCompany.createMany({ data: DEFAULTS.map((row) => ({ ...row, isActive: true })) });
+  }
+  await prisma.platformSetting.update({ where: { id: setting.id }, data: { couriersSeeded: true } });
 }
 
 const courierSchema = z.object({
@@ -23,6 +44,8 @@ const courierSchema = z.object({
   economyFee: z.number().min(0),
   expressDays: z.number().int().positive(),
   standardDays: z.number().int().positive(),
+  isActive: z.boolean().optional(),
+  isAuthorized: z.boolean().optional(),
   notes: z.string().optional().nullable(),
 });
 
@@ -39,7 +62,17 @@ async function listCouriers(req, res, next) {
 async function createCourier(req, res, next) {
   try {
     const data = courierSchema.parse(req.body);
-    const courier = await prisma.courierCompany.create({ data: { ...data, isAuthorized: false, isActive: true } });
+    const setting = await getOrCreatePlatformSetting();
+    if (!setting.couriersSeeded) {
+      await prisma.platformSetting.update({ where: { id: setting.id }, data: { couriersSeeded: true } });
+    }
+    const courier = await prisma.courierCompany.create({
+      data: {
+        ...data,
+        isAuthorized: data.isAuthorized ?? false,
+        isActive: data.isActive ?? true,
+      },
+    });
     res.status(201).json({ courier });
   } catch (err) {
     if (err.name === 'ZodError') return res.status(400).json({ error: err.errors[0].message });
@@ -68,6 +101,65 @@ async function authorizeCourier(req, res, next) {
     });
     res.json({ courier });
   } catch (err) {
+    next(err);
+  }
+}
+
+async function deleteCourier(req, res, next) {
+  try {
+    const id = asId(req.params.id);
+    const existing = await prisma.courierCompany.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Courier not found.' });
+
+    const setting = await getOrCreatePlatformSetting();
+    if (!setting.couriersSeeded) {
+      await prisma.platformSetting.update({ where: { id: setting.id }, data: { couriersSeeded: true } });
+    }
+    await prisma.courierCompany.delete({ where: { id } });
+    res.json({ ok: true, id });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getShippingSettings(req, res, next) {
+  try {
+    const setting = await getOrCreatePlatformSetting();
+    res.json({
+      settings: {
+        defaultLocalFee: setting.defaultLocalFee ?? 200,
+        cargoBaseFee: setting.cargoBaseFee ?? 150,
+        cargoRatePerKg: setting.cargoRatePerKg ?? 120,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+const shippingSettingsSchema = z.object({
+  defaultLocalFee: z.number().min(0),
+  cargoBaseFee: z.number().min(0),
+  cargoRatePerKg: z.number().min(0),
+});
+
+async function updateShippingSettings(req, res, next) {
+  try {
+    const data = shippingSettingsSchema.parse(req.body);
+    const setting = await getOrCreatePlatformSetting();
+    const updated = await prisma.platformSetting.update({
+      where: { id: setting.id },
+      data,
+    });
+    res.json({
+      settings: {
+        defaultLocalFee: updated.defaultLocalFee,
+        cargoBaseFee: updated.cargoBaseFee,
+        cargoRatePerKg: updated.cargoRatePerKg,
+      },
+    });
+  } catch (err) {
+    if (err.name === 'ZodError') return res.status(400).json({ error: err.errors[0].message });
     next(err);
   }
 }
@@ -107,4 +199,13 @@ async function publicOptions(req, res, next) {
   }
 }
 
-module.exports = { listCouriers, createCourier, updateCourier, authorizeCourier, publicOptions };
+module.exports = {
+  listCouriers,
+  createCourier,
+  updateCourier,
+  authorizeCourier,
+  deleteCourier,
+  getShippingSettings,
+  updateShippingSettings,
+  publicOptions,
+};

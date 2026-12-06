@@ -1,0 +1,1604 @@
+const crypto = require('crypto');
+const prisma = require('../utils/db');
+const { asId } = require('../utils/ids');
+const { creditWallet } = require('../utils/wallet');
+const { emitToAdmin, emitToNovaAccount } = require('../realtime');
+
+const DEFAULT_BOOST_PACKAGES = [
+  { id: 'boost-1', name: 'Turbo x2', multiplier: 2, durationDays: 1, price: 5, currency: 'NVX' },
+  { id: 'boost-2', name: 'Hyper x5', multiplier: 5, durationDays: 3, price: 20, currency: 'NVX' },
+  { id: 'boost-3', name: 'Omega x10', multiplier: 10, durationDays: 7, price: 50, currency: 'NVX' },
+];
+
+const DEFAULT_EXTERNAL_WALLETS = [
+  { id: 'ext-metamask', name: 'MetaMask', network: 'Ethereum / EVM', icon: 'Wallet', isActive: true },
+  { id: 'ext-trust', name: 'Trust Wallet', network: 'BEP-20 / BSC', icon: 'Shield', isActive: true },
+];
+
+function withLegacyId(row) {
+  if (!row) return row;
+  return { ...row, _id: row.id };
+}
+
+async function getOrCreateNovaConfig() {
+  let config = await prisma.novaConfig.findUnique({ where: { key: 'main' } });
+  if (!config) {
+    config = await prisma.novaConfig.create({
+      data: {
+        key: 'main',
+        coinName: 'Nexvora',
+        coinSymbol: 'NVX',
+        coinValueUsd: 0.10,
+        coinValuePkr: 28.0,
+        miningRatePerMin: 0.002,
+        adBoostMultiplier: 2.5,
+        adCostPerMinuteUsd: 0.015,
+        adUserSharePercent: 60,
+        estimatedSessionMinutes: 60,
+        maxBackgroundHours: 24,
+        basicMiningEnabled: true,
+        adMiningEnabled: true,
+        minWithdrawal: 50,
+        withdrawFee: 0,
+        externalWallets: DEFAULT_EXTERNAL_WALLETS,
+        boostPackages: DEFAULT_BOOST_PACKAGES,
+      },
+    });
+
+    // Seed starter hardware & third-party ad placements once on first boot
+    const prodCount = await prisma.novaHardwareProduct.count();
+    if (prodCount === 0) {
+      await prisma.novaHardwareProduct.createMany({
+        data: [
+          {
+            name: 'Antminer S19 Pro',
+            description: 'High-efficiency ASIC miner for maximum NVX extraction.',
+            price: 250,
+            hashrate: '110 TH/s',
+            hashrateVal: 110,
+            icon: 'Cpu',
+            color: 'text-premium-neon',
+            isActive: true,
+          },
+          {
+            name: 'NVIDIA RTX 4090 Cluster',
+            description: 'Distributed GPU grid for parallel protocol synchronization.',
+            price: 150,
+            hashrate: '45 TH/s',
+            hashrateVal: 45,
+            icon: 'Zap',
+            color: 'text-premium-purple',
+            isActive: true,
+          },
+          {
+            name: 'Quantum Thermal Unit',
+            description: 'Cooling module that boosts node stability and mining rate.',
+            price: 75,
+            hashrate: '15 TH/s',
+            hashrateVal: 15,
+            icon: 'Thermometer',
+            color: 'text-premium-gold',
+            isActive: true,
+          },
+        ],
+      });
+    }
+
+    const adCount = await prisma.novaAd.count();
+    if (adCount === 0) {
+      await prisma.novaAd.createMany({
+        data: [
+          {
+            title: 'Delicious Sheri Artisanal Mithai & Cakes',
+            network: 'Partner Spotlight',
+            code: 'Order fresh mithai, gift hampers & cakes — pay or redeem rewards seamlessly.',
+            targetUrl: 'https://delicious-sheri.web.app/shop',
+            displayPages: ['Dashboard', 'Mining', 'Wallet', 'StoreMining'],
+            position: 'top',
+            cpmRateUsd: 3.0,
+            costPerMinUsd: 0.015,
+            isActive: true,
+          },
+          {
+            title: 'Cloud Hashrate Partner Network',
+            network: 'Third-Party Ad Network',
+            code: 'Ad-supported mining active: sponsor revenue is shared directly with your NVX wallet.',
+            targetUrl: 'https://nova-coin-d74c9.web.app/mining',
+            displayPages: ['Mining', 'StoreMining', 'Dashboard'],
+            position: 'floating',
+            cpmRateUsd: 2.5,
+            costPerMinUsd: 0.015,
+            isActive: true,
+          },
+        ],
+      });
+    }
+  }
+  return config;
+}
+
+function formatPublicConfig(config) {
+  const miningRate = Number(config.miningRatePerMin) || 0.002;
+  const adBoostMultiplier = Number(config.adBoostMultiplier) || 2.5;
+  const adCostPerMinuteUsd = Number(config.adCostPerMinuteUsd) || 0.015;
+  const adUserSharePercent = Number(config.adUserSharePercent) ?? 60;
+  const coinValueUsd = Number(config.coinValueUsd) || 0.10;
+  const coinValuePkr = Number(config.coinValuePkr) || 28.0;
+
+  return {
+    ...config,
+    _id: config.id,
+    // Legacy Nexvora frontend compatibility fields
+    miningRate,
+    coinValue: coinValueUsd,
+    maxMiningMinutesPerSync: Math.round((config.maxBackgroundHours || 24) * 60),
+    features: {
+      basicMining: config.basicMiningEnabled !== false,
+      adMining: config.adMiningEnabled !== false,
+      ads: true,
+      surveys: true,
+      forms: true,
+    },
+    externalWallets: Array.isArray(config.externalWallets) ? config.externalWallets : DEFAULT_EXTERNAL_WALLETS,
+    boostPackages: Array.isArray(config.boostPackages) ? config.boostPackages : DEFAULT_BOOST_PACKAGES,
+    adBoostMultiplier,
+    adCostPerMinuteUsd,
+    adUserSharePercent,
+    coinValueUsd,
+    coinValuePkr,
+  };
+}
+
+function getActiveBoostMultiplier(account) {
+  const now = new Date();
+  const boosts = Array.isArray(account?.activeBoosts) ? account.activeBoosts : [];
+  return boosts
+    .filter((b) => b && b.expiresAt && new Date(b.expiresAt) > now)
+    .reduce((acc, b) => acc * (Number(b.multiplier) || 1), 1.0);
+}
+
+/**
+ * Settles any elapsed cloud-mining time since `session.lastSyncedAt` (capped at
+ * `config.maxBackgroundHours`, default 24h) so mining continues uninterrupted
+ * even when the user closes, navigates away, or locks their mobile screen.
+ */
+async function settleSessionEarnings(accountId, explicitConfig = null) {
+  const [account, session, config] = await Promise.all([
+    prisma.novaAccount.findUnique({ where: { id: accountId } }),
+    prisma.novaMiningSession.findUnique({ where: { accountId } }),
+    explicitConfig ? Promise.resolve(explicitConfig) : getOrCreateNovaConfig(),
+  ]);
+
+  if (!account || !session || !session.isActive) {
+    return { account, session, config, settledNvx: 0, adRevUsd: 0 };
+  }
+
+  const now = new Date();
+  const lastSync = new Date(session.lastSyncedAt || session.startTime);
+  const maxSeconds = Math.max(60, Math.round((Number(config.maxBackgroundHours) || 24) * 3600));
+  const rawSeconds = Math.max(0, Math.floor((now.getTime() - lastSync.getTime()) / 1000));
+  const elapsedSeconds = Math.min(rawSeconds, maxSeconds);
+
+  if (elapsedSeconds < 2) {
+    return { account, session, config, settledNvx: 0, adRevUsd: 0 };
+  }
+
+  const elapsedMin = elapsedSeconds / 60;
+  const boostMult = getActiveBoostMultiplier(account);
+  const hashrate = Number(account.hashrate) || 1.0;
+  const ratePerMin = Number(config.miningRatePerMin) || 0.002;
+  const coinValueUsd = Math.max(0.0001, Number(config.coinValueUsd) || 0.10);
+
+  const baseNvx = ratePerMin * elapsedMin * hashrate * boostMult;
+  let adBonusNvx = 0;
+  let userAdShareNvx = 0;
+  let adRevUsd = 0;
+  let platformAdShareUsd = 0;
+  let newImpressions = 0;
+
+  if (session.adSupported && config.adMiningEnabled !== false) {
+    const mult = Math.max(1, Number(config.adBoostMultiplier) || 2.5);
+    adBonusNvx = baseNvx * (mult - 1);
+    adRevUsd = elapsedMin * (Number(config.adCostPerMinuteUsd) || 0.015);
+    const sharePct = Math.min(100, Math.max(0, Number(config.adUserSharePercent) || 60));
+    const userShareUsd = adRevUsd * (sharePct / 100);
+    platformAdShareUsd = Math.max(0, adRevUsd - userShareUsd);
+    userAdShareNvx = userShareUsd / coinValueUsd;
+    newImpressions = Math.max(1, Math.floor(elapsedSeconds / 30));
+  }
+
+  const totalEarnedNvx = Math.max(0, baseNvx + adBonusNvx + userAdShareNvx);
+  const totalUsdValue = totalEarnedNvx * coinValueUsd;
+
+  const [updatedAccount, updatedSession] = await Promise.all([
+    prisma.novaAccount.update({
+      where: { id: account.id },
+      data: {
+        balance: { increment: totalEarnedNvx },
+        miningEarnings: { increment: baseNvx },
+        adEarningsNvx: { increment: adBonusNvx + userAdShareNvx },
+        adRevenueGeneratedUsd: { increment: adRevUsd },
+      },
+    }),
+    prisma.novaMiningSession.update({
+      where: { id: session.id },
+      data: {
+        lastSyncedAt: now,
+        accumulatedReward: { increment: totalEarnedNvx },
+        adBonusReward: { increment: adBonusNvx + userAdShareNvx },
+        adRevenueUsd: { increment: adRevUsd },
+        adImpressions: { increment: newImpressions },
+        totalActiveSeconds: { increment: elapsedSeconds },
+      },
+    }),
+  ]);
+
+  if (platformAdShareUsd > 0) {
+    await prisma.novaConfig.update({
+      where: { id: config.id },
+      data: { platformAdRevenueUsd: { increment: platformAdShareUsd } },
+    });
+  }
+
+  if (totalEarnedNvx >= 0.000001) {
+    const mins = (elapsedSeconds / 60).toFixed(1);
+    await prisma.novaTransaction.create({
+      data: {
+        accountId: account.id,
+        accountEmail: account.email,
+        accountName: account.name,
+        type: session.adSupported ? 'ad_reward' : 'mining',
+        amount: Number(totalEarnedNvx.toFixed(8)),
+        currency: 'NVX',
+        usdValue: Number(totalUsdValue.toFixed(6)),
+        status: 'completed',
+        source: session.adSupported ? 'Cloud Ad-Mining Node' : 'Cloud Mining Node',
+        destination: account.walletAddress,
+        txHash: `MINE-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+        note: session.adSupported
+          ? `Background ad-supported mining (${mins}m · +${(adBonusNvx + userAdShareNvx).toFixed(6)} ad bonus)`
+          : `Background cloud mining (${mins}m)`,
+        meta: {
+          elapsedSeconds,
+          adSupported: session.adSupported,
+          baseNvx,
+          adBonusNvx: adBonusNvx + userAdShareNvx,
+          adRevUsd,
+          platformAdShareUsd,
+        },
+      },
+    });
+  }
+
+  emitToNovaAccount(account.id, 'nova:balance-updated', {
+    balance: updatedAccount.balance,
+    accumulatedReward: updatedSession.accumulatedReward,
+  });
+
+  return { account: updatedAccount, session: updatedSession, config, settledNvx: totalEarnedNvx, adRevUsd };
+}
+
+// ===========================================================================
+// PUBLIC & USER ENDPOINTS (/api/nova/*)
+// ===========================================================================
+
+async function getPublicConfig(req, res, next) {
+  try {
+    const config = await getOrCreateNovaConfig();
+    res.json(formatPublicConfig(config));
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getProfile(req, res, next) {
+  try {
+    const { account, session, config } = await settleSessionEarnings(req.novaAccount.id);
+    const acc = account || req.novaAccount;
+    res.json({
+      ...withLegacyId(acc),
+      isAdmin: false,
+      activeBoosts: Array.isArray(acc.activeBoosts) ? acc.activeBoosts : [],
+      session: session ? withLegacyId(session) : { isActive: false, adSupported: acc.adMiningOptIn },
+      config: formatPublicConfig(config),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getMiningSession(req, res, next) {
+  try {
+    const { account, session, config, settledNvx } = await settleSessionEarnings(req.novaAccount.id);
+    const acc = account || req.novaAccount;
+    const sess = session || {
+      isActive: false,
+      adSupported: Boolean(acc.adMiningOptIn),
+      accumulatedReward: 0,
+      adBonusReward: 0,
+      adImpressions: 0,
+      adRevenueUsd: 0,
+      totalActiveSeconds: 0,
+    };
+
+    res.json({
+      ...withLegacyId(sess),
+      hashrate: acc.hashrate || 1.0,
+      balance: acc.balance || 0,
+      miningEarnings: acc.miningEarnings || 0,
+      adEarningsNvx: acc.adEarningsNvx || 0,
+      adRevenueGeneratedUsd: acc.adRevenueGeneratedUsd || 0,
+      adMiningOptIn: acc.adMiningOptIn,
+      boosts: Array.isArray(acc.activeBoosts) ? acc.activeBoosts : [],
+      settledNvx,
+      config: formatPublicConfig(config),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function startMining(req, res, next) {
+  try {
+    const config = await getOrCreateNovaConfig();
+    if (config.basicMiningEnabled === false) {
+      return res.status(403).json({ error: 'Mining is currently paused by the platform admin.' });
+    }
+
+    const account = req.novaAccount;
+    const adSupported =
+      typeof req.body?.adSupported === 'boolean'
+        ? req.body.adSupported && config.adMiningEnabled !== false
+        : Boolean(account.adMiningOptIn) && config.adMiningEnabled !== false;
+
+    const now = new Date();
+    const existing = await prisma.novaMiningSession.findUnique({ where: { accountId: account.id } });
+
+    let session;
+    if (existing && existing.isActive) {
+      // Settle any pending background time before updating mode
+      await settleSessionEarnings(account.id, config);
+      session = await prisma.novaMiningSession.update({
+        where: { id: existing.id },
+        data: { adSupported, lastSyncedAt: now },
+      });
+    } else if (existing) {
+      session = await prisma.novaMiningSession.update({
+        where: { id: existing.id },
+        data: {
+          isActive: true,
+          adSupported,
+          startTime: now,
+          lastSyncedAt: now,
+          endTime: null,
+        },
+      });
+    } else {
+      session = await prisma.novaMiningSession.create({
+        data: {
+          accountId: account.id,
+          isActive: true,
+          adSupported,
+          startTime: now,
+          lastSyncedAt: now,
+        },
+      });
+    }
+
+    const updatedAccount = await prisma.novaAccount.update({
+      where: { id: account.id },
+      data: { adMiningOptIn: adSupported },
+    });
+
+    emitToAdmin('nova:session-updated', { accountId: account.id, email: account.email, isActive: true, adSupported });
+
+    res.json({
+      ...withLegacyId(session),
+      hashrate: updatedAccount.hashrate || 1.0,
+      balance: updatedAccount.balance || 0,
+      adMiningOptIn: updatedAccount.adMiningOptIn,
+      accumulatedReward: session.accumulatedReward || 0,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function syncMining(req, res, next) {
+  try {
+    const session = await prisma.novaMiningSession.findUnique({ where: { accountId: req.novaAccount.id } });
+    if (!session || !session.isActive) {
+      return res.status(404).json({ error: 'No active mining session found.' });
+    }
+
+    const settled = await settleSessionEarnings(req.novaAccount.id);
+    res.json({
+      reward: settled.settledNvx,
+      accumulatedReward: settled.session?.accumulatedReward || 0,
+      adBonusReward: settled.session?.adBonusReward || 0,
+      adRevenueUsd: settled.session?.adRevenueUsd || 0,
+      totalActiveSeconds: settled.session?.totalActiveSeconds || 0,
+      balance: settled.account?.balance || 0,
+      miningEarnings: settled.account?.miningEarnings || 0,
+      adEarningsNvx: settled.account?.adEarningsNvx || 0,
+      isActive: settled.session?.isActive ?? false,
+      adSupported: settled.session?.adSupported ?? false,
+      lastSyncedAt: settled.session?.lastSyncedAt,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function toggleAdMining(req, res, next) {
+  try {
+    const config = await getOrCreateNovaConfig();
+    const enabled = Boolean(req.body?.enabled) && config.adMiningEnabled !== false;
+
+    const existing = await prisma.novaMiningSession.findUnique({ where: { accountId: req.novaAccount.id } });
+    if (existing && existing.isActive) {
+      await settleSessionEarnings(req.novaAccount.id, config);
+    }
+
+    const updatedAccount = await prisma.novaAccount.update({
+      where: { id: req.novaAccount.id },
+      data: { adMiningOptIn: enabled },
+    });
+
+    let updatedSession = existing;
+    if (existing) {
+      updatedSession = await prisma.novaMiningSession.update({
+        where: { id: existing.id },
+        data: { adSupported: enabled },
+      });
+    }
+
+    emitToAdmin('nova:session-updated', { accountId: updatedAccount.id, adSupported: enabled });
+
+    res.json({
+      adMiningOptIn: updatedAccount.adMiningOptIn,
+      adSupported: enabled,
+      session: updatedSession ? withLegacyId(updatedSession) : null,
+      balance: updatedAccount.balance,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function stopMining(req, res, next) {
+  try {
+    const existing = await prisma.novaMiningSession.findUnique({ where: { accountId: req.novaAccount.id } });
+    if (!existing || !existing.isActive) {
+      return res.status(404).json({ error: 'No active mining session to stop.' });
+    }
+
+    const settled = await settleSessionEarnings(req.novaAccount.id);
+    const now = new Date();
+    const stopped = await prisma.novaMiningSession.update({
+      where: { id: existing.id },
+      data: { isActive: false, endTime: now, lastSyncedAt: now },
+    });
+
+    emitToAdmin('nova:session-updated', { accountId: req.novaAccount.id, isActive: false });
+
+    res.json({
+      message: 'Cloud mining session stopped',
+      totalReward: stopped.accumulatedReward || 0,
+      accumulatedReward: stopped.accumulatedReward || 0,
+      balance: settled.account?.balance || 0,
+      session: withLegacyId(stopped),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function buyBoost(req, res, next) {
+  try {
+    const { boostId } = req.body;
+    const config = await getOrCreateNovaConfig();
+    const packages = Array.isArray(config.boostPackages) ? config.boostPackages : DEFAULT_BOOST_PACKAGES;
+    const pkg = packages.find((p) => p.id === boostId);
+    if (!pkg) return res.status(404).json({ error: 'Boost package not found.' });
+
+    const account = req.novaAccount;
+    if (account.balance < pkg.price) {
+      return res.status(400).json({ error: `Insufficient NVX balance for ${pkg.name}` });
+    }
+
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + (Number(pkg.durationDays) || 1));
+    const currentBoosts = Array.isArray(account.activeBoosts) ? account.activeBoosts : [];
+    const newBoosts = [...currentBoosts, { type: pkg.name, multiplier: pkg.multiplier, expiresAt: expiresAt.toISOString() }];
+
+    const updated = await prisma.novaAccount.update({
+      where: { id: account.id },
+      data: { balance: { decrement: pkg.price }, activeBoosts: newBoosts },
+    });
+
+    await prisma.novaTransaction.create({
+      data: {
+        accountId: account.id,
+        accountEmail: account.email,
+        accountName: account.name,
+        type: 'purchase',
+        amount: pkg.price,
+        currency: 'NVX',
+        usdValue: pkg.price * (config.coinValueUsd || 0.1),
+        status: 'completed',
+        source: account.walletAddress,
+        destination: 'Platform Boost Store',
+        txHash: `BOOST-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+        note: `Purchased ${pkg.name} (${pkg.multiplier}x)`,
+      },
+    });
+
+    res.json({ message: 'Boost activated', activeBoosts: newBoosts, balance: updated.balance });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getWallet(req, res, next) {
+  try {
+    const { account, config } = await settleSessionEarnings(req.novaAccount.id);
+    const acc = account || req.novaAccount;
+    const txs = await prisma.novaTransaction.findMany({
+      where: { accountId: acc.id },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+    const externalWallets = Array.isArray(config.externalWallets) ? config.externalWallets : DEFAULT_EXTERNAL_WALLETS;
+
+    res.json({
+      balance: acc.balance,
+      linkBalance: acc.linkBalance || 0,
+      cashBalance: acc.cashBalance || 0,
+      miningEarnings: acc.miningEarnings || 0,
+      adEarningsNvx: acc.adEarningsNvx || 0,
+      walletAddress: acc.walletAddress,
+      isActive: acc.isWalletActive,
+      attachedWallet: acc.attachedWallet || null,
+      coinValueUsd: config.coinValueUsd,
+      coinValuePkr: config.coinValuePkr,
+      history: txs.map(withLegacyId),
+      availableExternal: externalWallets.filter((w) => w.isActive),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function attachExternalWallet(req, res, next) {
+  try {
+    const { type, address, network } = req.body;
+    const attached = { type, address, network };
+    await prisma.novaAccount.update({
+      where: { id: req.novaAccount.id },
+      data: { attachedWallet: attached, isWalletActive: true },
+    });
+    res.json({ message: 'External wallet linked', attachedWallet: attached });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function transferFunds(req, res, next) {
+  try {
+    const { recipient, amount, type, sourceLabel, destLabel } = req.body;
+    const amountNum = Number(amount);
+    if (!amountNum || amountNum <= 0 || Number.isNaN(amountNum)) {
+      return res.status(400).json({ error: 'Amount must be greater than zero.' });
+    }
+
+    const settled = await settleSessionEarnings(req.novaAccount.id);
+    const account = settled.account || req.novaAccount;
+    const config = settled.config || (await getOrCreateNovaConfig());
+
+    if (type === 'external-withdraw' && !account.isWalletActive && !account.attachedWallet?.address) {
+      return res.status(403).json({ error: 'Connect MetaMask or an external wallet before withdrawing.' });
+    }
+
+    if (type === 'internal-to-link') {
+      if (account.balance < amountNum) return res.status(400).json({ error: 'Insufficient NVX balance.' });
+      await prisma.novaAccount.update({
+        where: { id: account.id },
+        data: { balance: { decrement: amountNum }, linkBalance: { increment: amountNum } },
+      });
+    } else if (type === 'link-to-cash') {
+      if (account.linkBalance < amountNum) return res.status(400).json({ error: 'Insufficient bridge balance.' });
+      const usdCredit = amountNum * (config.coinValueUsd || 0.1);
+      await prisma.novaAccount.update({
+        where: { id: account.id },
+        data: { linkBalance: { decrement: amountNum }, cashBalance: { increment: usdCredit } },
+      });
+    } else if (type === 'to-sheri-wallet') {
+      if (account.balance < amountNum) return res.status(400).json({ error: 'Insufficient NVX balance.' });
+      const dsUser = await prisma.user.findUnique({ where: { email: account.email } });
+      if (!dsUser) {
+        return res.status(400).json({ error: 'Create a Delicious Sheri customer account with the same email first.' });
+      }
+      const pkrCredit = Number((amountNum * (config.coinValuePkr || 28)).toFixed(2));
+      await prisma.novaAccount.update({
+        where: { id: account.id },
+        data: { balance: { decrement: amountNum } },
+      });
+      await creditWallet('customer', dsUser.id, pkrCredit, `Converted ${amountNum} NVX to Delicious Sheri store wallet`);
+      const tx = await prisma.novaTransaction.create({
+        data: {
+          accountId: account.id,
+          accountEmail: account.email,
+          accountName: account.name,
+          type: 'store_spend',
+          amount: amountNum,
+          currency: 'NVX',
+          usdValue: amountNum * (config.coinValueUsd || 0.1),
+          status: 'completed',
+          recipient: dsUser.email,
+          source: account.walletAddress,
+          destination: `Delicious Sheri Wallet (Rs ${pkrCredit})`,
+          txHash: `SHOP-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+          note: `Converted ${amountNum} NVX → Rs ${pkrCredit} Delicious Sheri credit`,
+        },
+      });
+      return res.json({ message: `Converted ${amountNum} NVX to Rs ${pkrCredit} in your Delicious Sheri Wallet!`, pkrCredit, transaction: withLegacyId(tx) });
+    } else if (type === 'p2p-transfer') {
+      if (account.balance < amountNum) return res.status(400).json({ error: 'Insufficient NVX balance.' });
+      const targetEmail = String(recipient || '').trim().toLowerCase();
+      const target = await prisma.novaAccount.findFirst({
+        where: { OR: [{ email: targetEmail }, { walletAddress: String(recipient || '').trim() }] },
+      });
+      if (!target) return res.status(404).json({ error: 'Recipient wallet or email not found.' });
+      if (target.id === account.id) return res.status(400).json({ error: 'Cannot transfer to yourself.' });
+
+      await prisma.$transaction([
+        prisma.novaAccount.update({ where: { id: account.id }, data: { balance: { decrement: amountNum } } }),
+        prisma.novaAccount.update({ where: { id: target.id }, data: { balance: { increment: amountNum } } }),
+      ]);
+
+      await prisma.novaTransaction.create({
+        data: {
+          accountId: target.id,
+          accountEmail: target.email,
+          accountName: target.name,
+          type: 'transfer',
+          amount: amountNum,
+          currency: 'NVX',
+          usdValue: amountNum * (config.coinValueUsd || 0.1),
+          status: 'completed',
+          source: account.email,
+          destination: target.walletAddress,
+          txHash: `P2P-IN-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+          note: `Received ${amountNum} NVX from ${account.email}`,
+        },
+      });
+    } else if (type === 'external-withdraw') {
+      if (account.balance < amountNum) return res.status(400).json({ error: 'Insufficient NVX balance.' });
+      if (amountNum < (config.minWithdrawal || 0)) {
+        return res.status(400).json({ error: `Minimum withdrawal is ${config.minWithdrawal} NVX.` });
+      }
+      await prisma.novaAccount.update({
+        where: { id: account.id },
+        data: { balance: { decrement: amountNum } },
+      });
+    } else {
+      if (account.balance < amountNum) return res.status(400).json({ error: 'Insufficient NVX balance.' });
+      await prisma.novaAccount.update({
+        where: { id: account.id },
+        data: { balance: { decrement: amountNum } },
+      });
+    }
+
+    const tx = await prisma.novaTransaction.create({
+      data: {
+        accountId: account.id,
+        accountEmail: account.email,
+        accountName: account.name,
+        type: type === 'p2p-transfer' ? 'transfer' : 'withdraw',
+        amount: amountNum,
+        currency: 'NVX',
+        usdValue: amountNum * (config.coinValueUsd || 0.1),
+        status: type === 'external-withdraw' ? 'pending' : 'completed',
+        recipient: recipient || 'INTERNAL_BRIDGE',
+        source: sourceLabel || 'Mining Wallet',
+        destination: destLabel || 'Bridge Vault',
+        txHash: `TX-${crypto.randomBytes(7).toString('hex').toUpperCase()}`,
+        note: `${type} (${amountNum} NVX)`,
+      },
+    });
+
+    res.json({ message: 'Transfer processed successfully', transaction: withLegacyId(tx) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function depositFunds(req, res, next) {
+  try {
+    const { amount, txHash, sourceLabel, destLabel } = req.body;
+    const amountNum = Number(amount);
+    if (!amountNum || amountNum <= 0) return res.status(400).json({ error: 'Invalid deposit amount.' });
+    const config = await getOrCreateNovaConfig();
+    const tx = await prisma.novaTransaction.create({
+      data: {
+        accountId: req.novaAccount.id,
+        accountEmail: req.novaAccount.email,
+        accountName: req.novaAccount.name,
+        type: 'deposit',
+        amount: amountNum,
+        currency: 'NVX',
+        usdValue: amountNum * (config.coinValueUsd || 0.1),
+        status: 'pending',
+        source: sourceLabel || 'External Source',
+        destination: destLabel || req.novaAccount.walletAddress,
+        txHash: txHash || `DEP-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+        note: 'Deposit request awaiting admin verification',
+      },
+    });
+    res.status(201).json(withLegacyId(tx));
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getActiveProducts(req, res, next) {
+  try {
+    await getOrCreateNovaConfig();
+    const products = await prisma.novaHardwareProduct.findMany({ where: { isActive: true }, orderBy: { price: 'asc' } });
+    res.json(products.map(withLegacyId));
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function buyProduct(req, res, next) {
+  try {
+    const id = asId(req.params.id);
+    const product = await prisma.novaHardwareProduct.findUnique({ where: { id } });
+    if (!product || !product.isActive) return res.status(404).json({ error: 'Hardware product not found.' });
+
+    const account = req.novaAccount;
+    if (account.balance < product.price) {
+      return res.status(400).json({ error: 'Insufficient NVX balance.' });
+    }
+
+    const boost = Number(product.hashrateVal) || parseFloat(product.hashrate) || 0.5;
+    const updated = await prisma.novaAccount.update({
+      where: { id: account.id },
+      data: {
+        balance: { decrement: product.price },
+        hashrate: { increment: boost },
+      },
+    });
+
+    await prisma.novaTransaction.create({
+      data: {
+        accountId: account.id,
+        accountEmail: account.email,
+        accountName: account.name,
+        type: 'purchase',
+        amount: product.price,
+        currency: 'NVX',
+        status: 'completed',
+        source: account.walletAddress,
+        destination: `Hardware: ${product.name}`,
+        txHash: `RIG-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+        note: `Purchased ${product.name} (+${boost} TH/s)`,
+      },
+    });
+
+    res.json({ message: 'Hardware deployed!', balance: updated.balance, hashrate: updated.hashrate });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getPageAds(req, res, next) {
+  try {
+    await getOrCreateNovaConfig();
+    const page = req.params.page || req.query.page || '';
+    const ads = await prisma.novaAd.findMany({ where: { isActive: true }, orderBy: { createdAt: 'desc' } });
+    const filtered = ads.filter((ad) => {
+      if (!page) return true;
+      const pages = Array.isArray(ad.displayPages) ? ad.displayPages : [];
+      return pages.length === 0 || pages.some((p) => String(p).toLowerCase() === String(page).toLowerCase());
+    });
+    res.json(filtered.map(withLegacyId));
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function trackAdEvent(req, res, next) {
+  try {
+    const id = asId(req.params.id);
+    const eventType = req.body?.event === 'click' ? 'click' : 'impression';
+    const ad = await prisma.novaAd.findUnique({ where: { id } });
+    if (!ad) return res.status(404).json({ error: 'Ad not found.' });
+
+    const updated = await prisma.novaAd.update({
+      where: { id },
+      data: eventType === 'click' ? { clicks: { increment: 1 } } : { impressions: { increment: 1 } },
+    });
+    res.json({ ok: true, impressions: updated.impressions, clicks: updated.clicks });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listSurveys(req, res, next) {
+  try {
+    const surveys = await prisma.novaSurvey.findMany({ where: { isActive: true }, orderBy: { createdAt: 'desc' } });
+    res.json(surveys.map(withLegacyId));
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function completeSurvey(req, res, next) {
+  try {
+    const surveyId = asId(req.params.id);
+    const survey = await prisma.novaSurvey.findUnique({ where: { id: surveyId } });
+    if (!survey || !survey.isActive) return res.status(404).json({ error: 'Survey not found.' });
+
+    const existing = await prisma.novaSurveyResponse.findFirst({
+      where: { surveyId, accountId: req.novaAccount.id },
+    });
+    if (existing) return res.status(400).json({ error: 'You already completed this survey.' });
+
+    const responseText = String(req.body?.response || 'Completed').trim();
+    const reward = Number(survey.reward) || 0;
+    const config = await getOrCreateNovaConfig();
+
+    await prisma.novaSurveyResponse.create({
+      data: {
+        surveyId,
+        accountId: req.novaAccount.id,
+        accountEmail: req.novaAccount.email,
+        accountName: req.novaAccount.name,
+        response: responseText,
+        reward,
+      },
+    });
+
+    const updated = await prisma.novaAccount.update({
+      where: { id: req.novaAccount.id },
+      data: { balance: { increment: reward } },
+    });
+
+    await prisma.novaTransaction.create({
+      data: {
+        accountId: req.novaAccount.id,
+        accountEmail: req.novaAccount.email,
+        accountName: req.novaAccount.name,
+        type: 'survey_reward',
+        amount: reward,
+        currency: 'NVX',
+        usdValue: reward * (config.coinValueUsd || 0.1),
+        status: 'completed',
+        source: `Survey: ${survey.title}`,
+        destination: req.novaAccount.walletAddress,
+        txHash: `SRV-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+        note: `Completed survey "${survey.title}"`,
+      },
+    });
+
+    res.json({ message: `Earned ${reward} NVX!`, balance: updated.balance });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// ===========================================================================
+// ADMIN ENDPOINTS (/api/admin/nova/* — protected by requireAdmin)
+// ===========================================================================
+
+async function adminOverview(req, res, next) {
+  try {
+    const config = await getOrCreateNovaConfig();
+    const [accounts, activeSessions, txCount] = await Promise.all([
+      prisma.novaAccount.findMany(),
+      prisma.novaMiningSession.findMany({ where: { isActive: true } }),
+      prisma.novaTransaction.count(),
+    ]);
+
+    const totalNvx = accounts.reduce((s, a) => s + (a.balance || 0), 0);
+    const totalCashUsd = accounts.reduce((s, a) => s + (a.cashBalance || 0), 0);
+    const adMiningCount = activeSessions.filter((s) => s.adSupported).length;
+
+    res.json({
+      userCount: accounts.length,
+      activeMining: activeSessions.length,
+      adMiningCount,
+      totalTransactions: txCount,
+      totalNvx: Number(totalNvx.toFixed(4)),
+      totalNVC: Number(totalNvx.toFixed(4)),
+      totalCashUsd: Number(totalCashUsd.toFixed(2)),
+      totalPortfolioUSD: Number((totalNvx * (config.coinValueUsd || 0.1)).toFixed(2)),
+      platformAdRevenueUsd: Number((config.platformAdRevenueUsd || 0).toFixed(4)),
+      platformAdDistributedUsd: Number((config.platformAdDistributedUsd || 0).toFixed(4)),
+      platformAdRetainedUsd: Number((config.platformAdRetainedUsd || 0).toFixed(4)),
+      config: formatPublicConfig(config),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminListUsers(req, res, next) {
+  try {
+    const users = await prisma.novaAccount.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
+    res.json({ users: users.map(withLegacyId) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminUpdateUserBalance(req, res, next) {
+  try {
+    const id = asId(req.params.id);
+    const { amount, action, walletType, note } = req.body;
+    const amt = Math.abs(Number(amount) || 0);
+    if (amt <= 0) return res.status(400).json({ error: 'Amount must be positive.' });
+
+    const account = await prisma.novaAccount.findUnique({ where: { id } });
+    if (!account) return res.status(404).json({ error: 'Nova user not found.' });
+
+    const field = walletType === 'cash' ? 'cashBalance' : 'balance';
+    const current = Number(account[field]) || 0;
+    const nextVal = action === 'subtract' ? Math.max(0, current - amt) : current + amt;
+
+    const updated = await prisma.novaAccount.update({
+      where: { id },
+      data: { [field]: nextVal },
+    });
+
+    const config = await getOrCreateNovaConfig();
+    await prisma.novaTransaction.create({
+      data: {
+        accountId: account.id,
+        accountEmail: account.email,
+        accountName: account.name,
+        type: action === 'subtract' ? 'admin_debit' : 'admin_credit',
+        amount: amt,
+        currency: walletType === 'cash' ? 'USD' : 'NVX',
+        usdValue: walletType === 'cash' ? amt : amt * (config.coinValueUsd || 0.1),
+        status: 'completed',
+        source: 'Admin Treasury',
+        destination: account.walletAddress,
+        txHash: `ADM-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+        note: note || `Admin ${action === 'subtract' ? 'deducted' : 'credited'} ${amt} ${walletType === 'cash' ? 'USD' : 'NVX'}`,
+      },
+    });
+
+    emitToNovaAccount(account.id, 'nova:balance-updated', { balance: updated.balance });
+    res.json({ user: withLegacyId(updated) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminToggleUserWallet(req, res, next) {
+  try {
+    const id = asId(req.params.id);
+    const account = await prisma.novaAccount.findUnique({ where: { id } });
+    if (!account) return res.status(404).json({ error: 'Nova user not found.' });
+    const updated = await prisma.novaAccount.update({
+      where: { id },
+      data: { isWalletActive: !account.isWalletActive },
+    });
+    res.json({ user: withLegacyId(updated), isWalletActive: updated.isWalletActive });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminTransfer(req, res, next) {
+  try {
+    const { accountId, email, amount, currency = 'NVX', direction = 'credit', note } = req.body;
+    const amt = Math.abs(Number(amount) || 0);
+    if (amt <= 0) return res.status(400).json({ error: 'Amount must be positive.' });
+
+    const account = accountId
+      ? await prisma.novaAccount.findUnique({ where: { id: asId(accountId) } })
+      : await prisma.novaAccount.findUnique({ where: { email: String(email || '').trim().toLowerCase() } });
+
+    if (!account) return res.status(404).json({ error: 'Nova account not found.' });
+
+    const field = currency === 'USD' ? 'cashBalance' : 'balance';
+    const current = Number(account[field]) || 0;
+    const nextVal = direction === 'debit' ? Math.max(0, current - amt) : current + amt;
+
+    const updated = await prisma.novaAccount.update({ where: { id: account.id }, data: { [field]: nextVal } });
+    const config = await getOrCreateNovaConfig();
+
+    const tx = await prisma.novaTransaction.create({
+      data: {
+        accountId: account.id,
+        accountEmail: account.email,
+        accountName: account.name,
+        type: direction === 'debit' ? 'admin_debit' : 'admin_credit',
+        amount: amt,
+        currency,
+        usdValue: currency === 'USD' ? amt : amt * (config.coinValueUsd || 0.1),
+        status: 'completed',
+        source: 'Admin Control Hub',
+        destination: account.walletAddress,
+        txHash: `TRN-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+        note: note || `Admin ${direction} (${amt} ${currency})`,
+      },
+    });
+
+    res.json({ user: withLegacyId(updated), transaction: withLegacyId(tx) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminGetConfig(req, res, next) {
+  try {
+    const config = await getOrCreateNovaConfig();
+    res.json({ config: formatPublicConfig(config) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminUpdateConfig(req, res, next) {
+  try {
+    const config = await getOrCreateNovaConfig();
+    const b = req.body || {};
+    const data = {};
+
+    if (b.coinValueUsd !== undefined) data.coinValueUsd = Math.max(0.0001, Number(b.coinValueUsd));
+    if (b.coinValue !== undefined && b.coinValueUsd === undefined) data.coinValueUsd = Math.max(0.0001, Number(b.coinValue));
+    if (b.coinValuePkr !== undefined) data.coinValuePkr = Math.max(0.01, Number(b.coinValuePkr));
+    if (b.miningRatePerMin !== undefined) data.miningRatePerMin = Math.max(0, Number(b.miningRatePerMin));
+    if (b.miningRate !== undefined && b.miningRatePerMin === undefined) data.miningRatePerMin = Math.max(0, Number(b.miningRate));
+    if (b.adBoostMultiplier !== undefined) data.adBoostMultiplier = Math.max(1, Number(b.adBoostMultiplier));
+    if (b.adCostPerMinuteUsd !== undefined) data.adCostPerMinuteUsd = Math.max(0, Number(b.adCostPerMinuteUsd));
+    if (b.adUserSharePercent !== undefined) data.adUserSharePercent = Math.min(100, Math.max(0, Number(b.adUserSharePercent)));
+    if (b.estimatedSessionMinutes !== undefined) data.estimatedSessionMinutes = Math.max(1, Math.round(Number(b.estimatedSessionMinutes)));
+    if (b.maxBackgroundHours !== undefined) data.maxBackgroundHours = Math.max(1, Number(b.maxBackgroundHours));
+    if (b.minWithdrawal !== undefined) data.minWithdrawal = Math.max(0, Number(b.minWithdrawal));
+    if (b.withdrawFee !== undefined) data.withdrawFee = Math.max(0, Number(b.withdrawFee));
+    if (b.basicMiningEnabled !== undefined) data.basicMiningEnabled = Boolean(b.basicMiningEnabled);
+    if (b.adMiningEnabled !== undefined) data.adMiningEnabled = Boolean(b.adMiningEnabled);
+    if (b.features?.basicMining !== undefined && b.basicMiningEnabled === undefined) data.basicMiningEnabled = Boolean(b.features.basicMining);
+
+    const updated = await prisma.novaConfig.update({ where: { id: config.id }, data });
+    res.json({ config: formatPublicConfig(updated) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminManageAdRevenue(req, res, next) {
+  try {
+    const { action, amountUsd, mode = 'all_ad_miners', accountId, note } = req.body;
+    const amtUsd = Number(amountUsd);
+    if (!amtUsd || amtUsd <= 0) return res.status(400).json({ error: 'Amount (USD) must be positive.' });
+
+    const config = await getOrCreateNovaConfig();
+    if ((config.platformAdRevenueUsd || 0) < amtUsd) {
+      return res.status(400).json({ error: `Available ad pool is only $${(config.platformAdRevenueUsd || 0).toFixed(4)}.` });
+    }
+
+    const coinUsd = Math.max(0.0001, config.coinValueUsd || 0.1);
+
+    if (action === 'retain') {
+      const updatedConfig = await prisma.novaConfig.update({
+        where: { id: config.id },
+        data: {
+          platformAdRevenueUsd: { decrement: amtUsd },
+          platformAdRetainedUsd: { increment: amtUsd },
+        },
+      });
+
+      const tx = await prisma.novaTransaction.create({
+        data: {
+          type: 'ad_retain',
+          amount: amtUsd,
+          currency: 'USD',
+          usdValue: amtUsd,
+          status: 'completed',
+          source: 'Ad Revenue Pool',
+          destination: 'Platform Treasury',
+          txHash: `RET-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+          note: note || `Retained $${amtUsd.toFixed(4)} ad revenue to platform treasury`,
+        },
+      });
+
+      return res.json({ config: formatPublicConfig(updatedConfig), transaction: withLegacyId(tx) });
+    }
+
+    if (action === 'distribute') {
+      let recipients = [];
+      if (mode === 'single_user' && accountId) {
+        const one = await prisma.novaAccount.findUnique({ where: { id: asId(accountId) } });
+        if (!one) return res.status(404).json({ error: 'Selected user not found.' });
+        recipients = [{ account: one, shareUsd: amtUsd }];
+      } else {
+        const adMiners = await prisma.novaAccount.findMany({
+          where: { OR: [{ adMiningOptIn: true }, { adRevenueGeneratedUsd: { gt: 0 } }] },
+        });
+        const poolUsers = adMiners.length > 0 ? adMiners : await prisma.novaAccount.findMany({ take: 50 });
+        if (poolUsers.length === 0) {
+          return res.status(400).json({ error: 'No Nova users exist yet to receive distribution.' });
+        }
+        const totalGen = poolUsers.reduce((s, u) => s + (u.adRevenueGeneratedUsd || 0), 0);
+        recipients = poolUsers.map((u) => ({
+          account: u,
+          shareUsd: totalGen > 0 ? amtUsd * ((u.adRevenueGeneratedUsd || 0) / totalGen) : amtUsd / poolUsers.length,
+        }));
+      }
+
+      const updatedConfig = await prisma.novaConfig.update({
+        where: { id: config.id },
+        data: {
+          platformAdRevenueUsd: { decrement: amtUsd },
+          platformAdDistributedUsd: { increment: amtUsd },
+        },
+      });
+
+      for (const item of recipients) {
+        if (item.shareUsd <= 0) continue;
+        const nvxCredit = item.shareUsd / coinUsd;
+        await prisma.novaAccount.update({
+          where: { id: item.account.id },
+          data: {
+            balance: { increment: nvxCredit },
+            adEarningsNvx: { increment: nvxCredit },
+          },
+        });
+        await prisma.novaTransaction.create({
+          data: {
+            accountId: item.account.id,
+            accountEmail: item.account.email,
+            accountName: item.account.name,
+            type: 'ad_payout',
+            amount: Number(nvxCredit.toFixed(6)),
+            currency: 'NVX',
+            usdValue: Number(item.shareUsd.toFixed(4)),
+            status: 'completed',
+            source: 'Ad Revenue Pool',
+            destination: item.account.walletAddress,
+            txHash: `ADPAY-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+            note: note || `Admin distributed ad payout ($${item.shareUsd.toFixed(4)} → ${nvxCredit.toFixed(4)} NVX)`,
+          },
+        });
+      }
+
+      return res.json({
+        config: formatPublicConfig(updatedConfig),
+        distributedToCount: recipients.length,
+        amountUsd: amtUsd,
+      });
+    }
+
+    return res.status(400).json({ error: 'Invalid action. Use "distribute" or "retain".' });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminGetSessions(req, res, next) {
+  try {
+    const sessions = await prisma.novaMiningSession.findMany({
+      where: { isActive: true },
+      orderBy: { lastSyncedAt: 'desc' },
+    });
+    const accounts = await prisma.novaAccount.findMany({
+      where: { id: { in: sessions.map((s) => s.accountId) } },
+    });
+    const byId = new Map(accounts.map((a) => [a.id, a]));
+    res.json({
+      sessions: sessions.map((s) => ({
+        ...withLegacyId(s),
+        user: byId.get(s.accountId) ? withLegacyId(byId.get(s.accountId)) : null,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminToggleGlobalMining(req, res, next) {
+  try {
+    const { action } = req.body;
+    const config = await getOrCreateNovaConfig();
+    if (action === 'start') {
+      await prisma.novaConfig.update({ where: { id: config.id }, data: { basicMiningEnabled: true } });
+      return res.json({ message: 'Global mining enabled' });
+    }
+    await prisma.novaConfig.update({ where: { id: config.id }, data: { basicMiningEnabled: false } });
+    await prisma.novaMiningSession.updateMany({
+      where: { isActive: true },
+      data: { isActive: false, endTime: new Date() },
+    });
+    res.json({ message: 'Global mining disabled and active nodes stopped' });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminTerminateSession(req, res, next) {
+  try {
+    const id = asId(req.params.id);
+    const session = await prisma.novaMiningSession.findUnique({ where: { id } });
+    if (session?.isActive) {
+      await settleSessionEarnings(session.accountId);
+    }
+    await prisma.novaMiningSession.update({ where: { id }, data: { isActive: false, endTime: new Date() } });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminGetLedger(req, res, next) {
+  try {
+    const { type, status, search, limit = 150 } = req.query;
+    const where = {};
+    if (type && type !== 'all') where.type = String(type);
+    if (status && status !== 'all') where.status = String(status);
+    let rows = await prisma.novaTransaction.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: Math.min(500, Number(limit) || 150),
+    });
+    if (search) {
+      const q = String(search).toLowerCase();
+      rows = rows.filter(
+        (r) =>
+          (r.accountEmail || '').toLowerCase().includes(q) ||
+          (r.accountName || '').toLowerCase().includes(q) ||
+          (r.txHash || '').toLowerCase().includes(q) ||
+          (r.note || '').toLowerCase().includes(q)
+      );
+    }
+    res.json({ transactions: rows.map(withLegacyId) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminListWithdrawals(req, res, next) {
+  try {
+    const rows = await prisma.novaTransaction.findMany({
+      where: { type: 'withdraw' },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+    res.json({
+      withdrawals: rows.map((r) => ({
+        ...withLegacyId(r),
+        user: { name: r.accountName, email: r.accountEmail },
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminHandleWithdrawal(req, res, next) {
+  try {
+    const id = asId(req.params.id);
+    const { status } = req.body;
+    const tx = await prisma.novaTransaction.findUnique({ where: { id } });
+    if (!tx) return res.status(404).json({ error: 'Withdrawal not found.' });
+
+    const updated = await prisma.novaTransaction.update({ where: { id }, data: { status } });
+    if (status === 'rejected' && tx.status === 'pending' && tx.accountId) {
+      await prisma.novaAccount.update({
+        where: { id: tx.accountId },
+        data: { balance: { increment: tx.amount } },
+      });
+    }
+    res.json({ withdrawal: withLegacyId(updated) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminListDeposits(req, res, next) {
+  try {
+    const rows = await prisma.novaTransaction.findMany({
+      where: { type: 'deposit' },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+    res.json({
+      deposits: rows.map((r) => ({
+        ...withLegacyId(r),
+        user: { name: r.accountName, email: r.accountEmail },
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminHandleDeposit(req, res, next) {
+  try {
+    const id = asId(req.params.id);
+    const { status } = req.body;
+    const tx = await prisma.novaTransaction.findUnique({ where: { id } });
+    if (!tx) return res.status(404).json({ error: 'Deposit not found.' });
+
+    if (status === 'approved' && tx.status === 'pending' && tx.accountId) {
+      await prisma.novaAccount.update({
+        where: { id: tx.accountId },
+        data: { balance: { increment: tx.amount } },
+      });
+    }
+    const updated = await prisma.novaTransaction.update({ where: { id }, data: { status } });
+    res.json({ deposit: withLegacyId(updated) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminListProducts(req, res, next) {
+  try {
+    await getOrCreateNovaConfig();
+    const products = await prisma.novaHardwareProduct.findMany({ orderBy: { createdAt: 'desc' } });
+    res.json({ products: products.map(withLegacyId) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminAddProduct(req, res, next) {
+  try {
+    const { name, description, price, hashrate, imageUrl } = req.body;
+    const product = await prisma.novaHardwareProduct.create({
+      data: {
+        name,
+        description: description || '',
+        price: Number(price) || 0,
+        hashrate: String(hashrate || '1.0'),
+        hashrateVal: parseFloat(hashrate) || 1.0,
+        imageUrl: imageUrl || null,
+        isActive: true,
+      },
+    });
+    res.status(201).json({ product: withLegacyId(product) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminDeleteProduct(req, res, next) {
+  try {
+    await prisma.novaHardwareProduct.delete({ where: { id: asId(req.params.id) } });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminListAds(req, res, next) {
+  try {
+    await getOrCreateNovaConfig();
+    const ads = await prisma.novaAd.findMany({ orderBy: { createdAt: 'desc' } });
+    res.json({ ads: ads.map(withLegacyId) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminAddAd(req, res, next) {
+  try {
+    const b = req.body || {};
+    const pages = Array.isArray(b.displayPages)
+      ? b.displayPages
+      : String(b.displayPages || 'Dashboard, Mining, Wallet, StoreMining')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+
+    const ad = await prisma.novaAd.create({
+      data: {
+        title: b.title || 'Sponsored Ad',
+        network: b.network || 'Third-Party Sponsor',
+        imageUrl: b.imageUrl || null,
+        targetUrl: b.targetUrl || null,
+        code: b.code || null,
+        displayPages: pages,
+        position: b.position || 'top',
+        cpmRateUsd: Number(b.cpmRateUsd) || 2.5,
+        costPerMinUsd: Number(b.costPerMinUsd) || 0.015,
+        width: b.width || '100%',
+        height: b.height || 'auto',
+        isActive: b.isActive ?? true,
+      },
+    });
+    res.status(201).json({ ad: withLegacyId(ad) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminUpdateAd(req, res, next) {
+  try {
+    const id = asId(req.params.id);
+    const b = req.body || {};
+    const data = {};
+    if (b.title !== undefined) data.title = b.title;
+    if (b.network !== undefined) data.network = b.network;
+    if (b.imageUrl !== undefined) data.imageUrl = b.imageUrl;
+    if (b.targetUrl !== undefined) data.targetUrl = b.targetUrl;
+    if (b.code !== undefined) data.code = b.code;
+    if (b.position !== undefined) data.position = b.position;
+    if (b.cpmRateUsd !== undefined) data.cpmRateUsd = Number(b.cpmRateUsd);
+    if (b.costPerMinUsd !== undefined) data.costPerMinUsd = Number(b.costPerMinUsd);
+    if (b.isActive !== undefined) data.isActive = Boolean(b.isActive);
+    if (b.displayPages !== undefined) {
+      data.displayPages = Array.isArray(b.displayPages)
+        ? b.displayPages
+        : String(b.displayPages).split(',').map((s) => s.trim()).filter(Boolean);
+    }
+
+    const ad = await prisma.novaAd.update({ where: { id }, data });
+    res.json({ ad: withLegacyId(ad) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminDeleteAd(req, res, next) {
+  try {
+    await prisma.novaAd.delete({ where: { id: asId(req.params.id) } });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminListSurveys(req, res, next) {
+  try {
+    const surveys = await prisma.novaSurvey.findMany({ orderBy: { createdAt: 'desc' } });
+    res.json({ surveys: surveys.map(withLegacyId) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminAddSurvey(req, res, next) {
+  try {
+    const { title, description, reward, externalUrl } = req.body;
+    const survey = await prisma.novaSurvey.create({
+      data: {
+        title,
+        description: description || '',
+        reward: Number(reward) || 0.1,
+        externalUrl: externalUrl || null,
+        isActive: true,
+      },
+    });
+    res.status(201).json({ survey: withLegacyId(survey) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminDeleteSurvey(req, res, next) {
+  try {
+    await prisma.novaSurvey.delete({ where: { id: asId(req.params.id) } });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminGetSurveyResponses(req, res, next) {
+  try {
+    const surveyId = asId(req.params.surveyId);
+    const rows = await prisma.novaSurveyResponse.findMany({
+      where: { surveyId },
+      orderBy: { createdAt: 'desc' },
+    });
+    res.json({
+      responses: rows.map((r) => ({
+        ...withLegacyId(r),
+        user: { name: r.accountName, email: r.accountEmail },
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminAddExternalWallet(req, res, next) {
+  try {
+    const { name, network, icon } = req.body;
+    const config = await getOrCreateNovaConfig();
+    const list = Array.isArray(config.externalWallets) ? [...config.externalWallets] : [];
+    list.push({ id: `ext-${crypto.randomBytes(4).toString('hex')}`, name, network, icon: icon || 'Wallet', isActive: true });
+    await prisma.novaConfig.update({ where: { id: config.id }, data: { externalWallets: list } });
+    res.status(201).json({ externalWallets: list });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminToggleExternalWallet(req, res, next) {
+  try {
+    const { id } = req.params;
+    const config = await getOrCreateNovaConfig();
+    const list = Array.isArray(config.externalWallets) ? [...config.externalWallets] : [];
+    const target = list.find((w) => w.id === id);
+    if (!target) return res.status(404).json({ error: 'Wallet link not found.' });
+    target.isActive = !target.isActive;
+    await prisma.novaConfig.update({ where: { id: config.id }, data: { externalWallets: list } });
+    res.json({ externalWallets: list });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminDeleteExternalWallet(req, res, next) {
+  try {
+    const { id } = req.params;
+    const config = await getOrCreateNovaConfig();
+    const list = (Array.isArray(config.externalWallets) ? config.externalWallets : []).filter((w) => w.id !== id);
+    await prisma.novaConfig.update({ where: { id: config.id }, data: { externalWallets: list } });
+    res.json({ externalWallets: list });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = {
+  getPublicConfig,
+  getProfile,
+  getMiningSession,
+  startMining,
+  syncMining,
+  toggleAdMining,
+  stopMining,
+  buyBoost,
+  getWallet,
+  attachExternalWallet,
+  transferFunds,
+  depositFunds,
+  getActiveProducts,
+  buyProduct,
+  getPageAds,
+  trackAdEvent,
+  listSurveys,
+  completeSurvey,
+  // Admin
+  adminOverview,
+  adminListUsers,
+  adminUpdateUserBalance,
+  adminToggleUserWallet,
+  adminTransfer,
+  adminGetConfig,
+  adminUpdateConfig,
+  adminManageAdRevenue,
+  adminGetSessions,
+  adminToggleGlobalMining,
+  adminTerminateSession,
+  adminGetLedger,
+  adminListWithdrawals,
+  adminHandleWithdrawal,
+  adminListDeposits,
+  adminHandleDeposit,
+  adminListProducts,
+  adminAddProduct,
+  adminDeleteProduct,
+  adminListAds,
+  adminAddAd,
+  adminUpdateAd,
+  adminDeleteAd,
+  adminListSurveys,
+  adminAddSurvey,
+  adminDeleteSurvey,
+  adminGetSurveyResponses,
+  adminAddExternalWallet,
+  adminToggleExternalWallet,
+  adminDeleteExternalWallet,
+};

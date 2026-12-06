@@ -10,6 +10,8 @@ router.post('/login', ctrl.login);
 router.post('/logout', ctrl.logout);
 
 // Everything below requires a valid admin JWT
+router.get('/me', requireAdmin, ctrl.me);
+router.post('/change-password', requireAdmin, ctrl.changePassword);
 router.get('/dashboard', requireAdmin, ctrl.dashboard);
 
 // Vendor Edit & Delete Routes
