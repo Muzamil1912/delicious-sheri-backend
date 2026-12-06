@@ -13,6 +13,9 @@ router.post('/ads/:id/event', ctrl.trackAdEvent);
 router.get('/profile', requireNovaUser, ctrl.getProfile);
 router.get('/users/profile', requireNovaUser, ctrl.getProfile);
 router.put('/users/profile/wallet', requireNovaUser, ctrl.attachExternalWallet);
+router.put('/permissions', requireNovaUser, ctrl.updatePermissions);
+router.get('/notifications', requireNovaUser, ctrl.getUserNotifications);
+router.post('/notifications/read', requireNovaUser, ctrl.markNotificationsRead);
 
 router.get('/mining/session', requireNovaUser, ctrl.getMiningSession);
 router.post('/mining/start', requireNovaUser, ctrl.startMining);

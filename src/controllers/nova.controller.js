@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const prisma = require('../utils/db');
 const { asId } = require('../utils/ids');
 const { creditWallet } = require('../utils/wallet');
-const { emitToAdmin, emitToNovaAccount } = require('../realtime');
+const { emitToAdmin, emitToNovaAccount, emitAll } = require('../realtime');
 
 const DEFAULT_BOOST_PACKAGES = [
   { id: 'boost-1', name: 'Turbo x2', multiplier: 2, durationDays: 1, price: 5, currency: 'NVX' },
@@ -32,6 +32,9 @@ async function getOrCreateNovaConfig() {
         coinValuePkr: 28.0,
         miningRatePerMin: 0.002,
         adBoostMultiplier: 2.5,
+        singleAdTierMultiplier: 1.5,
+        dualAdTierMultiplier: 3.0,
+        onboardingVersion: 1,
         adCostPerMinuteUsd: 0.015,
         adUserSharePercent: 60,
         estimatedSessionMinutes: 60,
@@ -119,7 +122,10 @@ async function getOrCreateNovaConfig() {
 
 function formatPublicConfig(config) {
   const miningRate = Number(config.miningRatePerMin) || 0.002;
-  const adBoostMultiplier = Number(config.adBoostMultiplier) || 2.5;
+  const singleAdTierMultiplier = Number(config.singleAdTierMultiplier) || 1.5;
+  const dualAdTierMultiplier = Number(config.dualAdTierMultiplier) || 3.0;
+  const adBoostMultiplier = Number(config.adBoostMultiplier) || dualAdTierMultiplier;
+  const onboardingVersion = Number(config.onboardingVersion) || 1;
   const adCostPerMinuteUsd = Number(config.adCostPerMinuteUsd) || 0.015;
   const adUserSharePercent = Number(config.adUserSharePercent) ?? 60;
   const coinValueUsd = Number(config.coinValueUsd) || 0.10;
@@ -142,10 +148,38 @@ function formatPublicConfig(config) {
     externalWallets: Array.isArray(config.externalWallets) ? config.externalWallets : DEFAULT_EXTERNAL_WALLETS,
     boostPackages: Array.isArray(config.boostPackages) ? config.boostPackages : DEFAULT_BOOST_PACKAGES,
     adBoostMultiplier,
+    singleAdTierMultiplier,
+    dualAdTierMultiplier,
+    onboardingVersion,
     adCostPerMinuteUsd,
     adUserSharePercent,
     coinValueUsd,
     coinValuePkr,
+  };
+}
+
+function computeAdTier(account, config) {
+  const notifOn = Boolean(account?.adNotificationEnabled);
+  const overlayOn = Boolean(account?.adOverlayEnabled);
+  const enabledCount = (notifOn ? 1 : 0) + (overlayOn ? 1 : 0);
+  if (enabledCount === 0) {
+    return { tier: 'none', enabledCount: 0, multiplier: 0, adRevFactor: 0, canMine: false };
+  }
+  if (enabledCount === 1) {
+    return {
+      tier: 'single',
+      enabledCount: 1,
+      multiplier: Number(config?.singleAdTierMultiplier) || 1.5,
+      adRevFactor: 0.6,
+      canMine: true,
+    };
+  }
+  return {
+    tier: 'dual',
+    enabledCount: 2,
+    multiplier: Number(config?.dualAdTierMultiplier) || 3.0,
+    adRevFactor: 1.0,
+    canMine: true,
   };
 }
 
@@ -196,10 +230,13 @@ async function settleSessionEarnings(accountId, explicitConfig = null) {
   let platformAdShareUsd = 0;
   let newImpressions = 0;
 
-  if (session.adSupported && config.adMiningEnabled !== false) {
-    const mult = Math.max(1, Number(config.adBoostMultiplier) || 2.5);
+  const tierInfo = computeAdTier(account, config);
+  const effectiveTier = tierInfo.canMine ? tierInfo : (session.adSupported ? { tier: 'single', multiplier: Number(config.singleAdTierMultiplier) || 1.5, adRevFactor: 0.6, canMine: true } : tierInfo);
+
+  if (session.adSupported && config.adMiningEnabled !== false && effectiveTier.canMine) {
+    const mult = Math.max(1, effectiveTier.multiplier);
     adBonusNvx = baseNvx * (mult - 1);
-    adRevUsd = elapsedMin * (Number(config.adCostPerMinuteUsd) || 0.015);
+    adRevUsd = elapsedMin * (Number(config.adCostPerMinuteUsd) || 0.015) * effectiveTier.adRevFactor;
     const sharePct = Math.min(100, Math.max(0, Number(config.adUserSharePercent) || 60));
     const userShareUsd = adRevUsd * (sharePct / 100);
     platformAdShareUsd = Math.max(0, adRevUsd - userShareUsd);
@@ -224,6 +261,7 @@ async function settleSessionEarnings(accountId, explicitConfig = null) {
       where: { id: session.id },
       data: {
         lastSyncedAt: now,
+        adTier: effectiveTier.tier,
         accumulatedReward: { increment: totalEarnedNvx },
         adBonusReward: { increment: adBonusNvx + userAdShareNvx },
         adRevenueUsd: { increment: adRevUsd },
@@ -252,15 +290,17 @@ async function settleSessionEarnings(accountId, explicitConfig = null) {
         currency: 'NVX',
         usdValue: Number(totalUsdValue.toFixed(6)),
         status: 'completed',
-        source: session.adSupported ? 'Cloud Ad-Mining Node' : 'Cloud Mining Node',
+        source: session.adSupported ? `Cloud Ad-Mining (${effectiveTier.tier.toUpperCase()} ${effectiveTier.multiplier}x)` : 'Cloud Mining Node',
         destination: account.walletAddress,
         txHash: `MINE-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
         note: session.adSupported
-          ? `Background ad-supported mining (${mins}m · +${(adBonusNvx + userAdShareNvx).toFixed(6)} ad bonus)`
+          ? `Cold mining (${mins}m · ${effectiveTier.tier} tier ${effectiveTier.multiplier}x · +${(adBonusNvx + userAdShareNvx).toFixed(6)} ad bonus)`
           : `Background cloud mining (${mins}m)`,
         meta: {
           elapsedSeconds,
           adSupported: session.adSupported,
+          adTier: effectiveTier.tier,
+          tierMultiplier: effectiveTier.multiplier,
           baseNvx,
           adBonusNvx: adBonusNvx + userAdShareNvx,
           adRevUsd,
@@ -295,11 +335,17 @@ async function getProfile(req, res, next) {
   try {
     const { account, session, config } = await settleSessionEarnings(req.novaAccount.id);
     const acc = account || req.novaAccount;
+    const tierInfo = computeAdTier(acc, config);
+    const needsOnboarding = (Number(acc.onboardingCompletedVersion) || 0) < (Number(config.onboardingVersion) || 1);
     res.json({
       ...withLegacyId(acc),
       isAdmin: false,
       activeBoosts: Array.isArray(acc.activeBoosts) ? acc.activeBoosts : [],
-      session: session ? withLegacyId(session) : { isActive: false, adSupported: acc.adMiningOptIn },
+      needsOnboarding,
+      adTier: tierInfo.tier,
+      activeMultiplier: tierInfo.multiplier,
+      canStartMining: tierInfo.canMine && !needsOnboarding,
+      session: session ? withLegacyId(session) : { isActive: false, adSupported: acc.adMiningOptIn, adTier: tierInfo.tier },
       config: formatPublicConfig(config),
     });
   } catch (err) {
@@ -311,9 +357,12 @@ async function getMiningSession(req, res, next) {
   try {
     const { account, session, config, settledNvx } = await settleSessionEarnings(req.novaAccount.id);
     const acc = account || req.novaAccount;
+    const tierInfo = computeAdTier(acc, config);
+    const needsOnboarding = (Number(acc.onboardingCompletedVersion) || 0) < (Number(config.onboardingVersion) || 1);
     const sess = session || {
       isActive: false,
       adSupported: Boolean(acc.adMiningOptIn),
+      adTier: tierInfo.tier,
       accumulatedReward: 0,
       adBonusReward: 0,
       adImpressions: 0,
@@ -329,6 +378,14 @@ async function getMiningSession(req, res, next) {
       adEarningsNvx: acc.adEarningsNvx || 0,
       adRevenueGeneratedUsd: acc.adRevenueGeneratedUsd || 0,
       adMiningOptIn: acc.adMiningOptIn,
+      adNotificationEnabled: Boolean(acc.adNotificationEnabled),
+      adOverlayEnabled: Boolean(acc.adOverlayEnabled),
+      devicePermissionGranted: Boolean(acc.devicePermissionGranted),
+      onboardingCompletedVersion: Number(acc.onboardingCompletedVersion) || 0,
+      needsOnboarding,
+      adTier: tierInfo.tier,
+      activeMultiplier: tierInfo.multiplier,
+      canStartMining: tierInfo.canMine && !needsOnboarding,
       boosts: Array.isArray(acc.activeBoosts) ? acc.activeBoosts : [],
       settledNvx,
       config: formatPublicConfig(config),
@@ -346,21 +403,25 @@ async function startMining(req, res, next) {
     }
 
     const account = req.novaAccount;
-    const adSupported =
-      typeof req.body?.adSupported === 'boolean'
-        ? req.body.adSupported && config.adMiningEnabled !== false
-        : Boolean(account.adMiningOptIn) && config.adMiningEnabled !== false;
+    const tierInfo = computeAdTier(account, config);
+    const needsOnboarding = (Number(account.onboardingCompletedVersion) || 0) < (Number(config.onboardingVersion) || 1);
+    if (!tierInfo.canMine || needsOnboarding) {
+      return res.status(403).json({
+        error: 'Enable at least one required ad permission in Setup or Settings before starting Cold Mining.',
+        code: 'PERMISSIONS_REQUIRED',
+      });
+    }
 
+    const adSupported = config.adMiningEnabled !== false;
     const now = new Date();
     const existing = await prisma.novaMiningSession.findUnique({ where: { accountId: account.id } });
 
     let session;
     if (existing && existing.isActive) {
-      // Settle any pending background time before updating mode
       await settleSessionEarnings(account.id, config);
       session = await prisma.novaMiningSession.update({
         where: { id: existing.id },
-        data: { adSupported, lastSyncedAt: now },
+        data: { adSupported, adTier: tierInfo.tier, lastSyncedAt: now },
       });
     } else if (existing) {
       session = await prisma.novaMiningSession.update({
@@ -368,6 +429,7 @@ async function startMining(req, res, next) {
         data: {
           isActive: true,
           adSupported,
+          adTier: tierInfo.tier,
           startTime: now,
           lastSyncedAt: now,
           endTime: null,
@@ -379,6 +441,7 @@ async function startMining(req, res, next) {
           accountId: account.id,
           isActive: true,
           adSupported,
+          adTier: tierInfo.tier,
           startTime: now,
           lastSyncedAt: now,
         },
@@ -390,13 +453,16 @@ async function startMining(req, res, next) {
       data: { adMiningOptIn: adSupported },
     });
 
-    emitToAdmin('nova:session-updated', { accountId: account.id, email: account.email, isActive: true, adSupported });
+    emitToAdmin('nova:session-updated', { accountId: account.id, email: account.email, isActive: true, adSupported, adTier: tierInfo.tier });
 
     res.json({
       ...withLegacyId(session),
       hashrate: updatedAccount.hashrate || 1.0,
       balance: updatedAccount.balance || 0,
       adMiningOptIn: updatedAccount.adMiningOptIn,
+      adTier: tierInfo.tier,
+      activeMultiplier: tierInfo.multiplier,
+      canStartMining: true,
       accumulatedReward: session.accumulatedReward || 0,
     });
   } catch (err) {
@@ -430,37 +496,126 @@ async function syncMining(req, res, next) {
   }
 }
 
-async function toggleAdMining(req, res, next) {
+async function updatePermissions(req, res, next) {
   try {
     const config = await getOrCreateNovaConfig();
-    const enabled = Boolean(req.body?.enabled) && config.adMiningEnabled !== false;
+    const b = req.body || {};
 
     const existing = await prisma.novaMiningSession.findUnique({ where: { accountId: req.novaAccount.id } });
     if (existing && existing.isActive) {
       await settleSessionEarnings(req.novaAccount.id, config);
     }
 
+    const notifOn = b.adNotificationEnabled !== undefined
+      ? Boolean(b.adNotificationEnabled)
+      : Boolean(req.novaAccount.adNotificationEnabled);
+    const overlayOn = b.adOverlayEnabled !== undefined
+      ? Boolean(b.adOverlayEnabled)
+      : Boolean(req.novaAccount.adOverlayEnabled);
+    const deviceGranted = b.devicePermissionGranted !== undefined
+      ? Boolean(b.devicePermissionGranted)
+      : Boolean(req.novaAccount.devicePermissionGranted);
+
+    const anyEnabled = notifOn || overlayOn;
+    const nextOnboardingVersion =
+      b.completeOnboarding && anyEnabled
+        ? Number(config.onboardingVersion) || 1
+        : Number(req.novaAccount.onboardingCompletedVersion) || 0;
+
     const updatedAccount = await prisma.novaAccount.update({
       where: { id: req.novaAccount.id },
-      data: { adMiningOptIn: enabled },
+      data: {
+        adNotificationEnabled: notifOn,
+        adOverlayEnabled: overlayOn,
+        devicePermissionGranted: deviceGranted,
+        adMiningOptIn: anyEnabled,
+        onboardingCompletedVersion: nextOnboardingVersion,
+      },
     });
+
+    const tierInfo = computeAdTier(updatedAccount, config);
+    const needsOnboarding = (Number(updatedAccount.onboardingCompletedVersion) || 0) < (Number(config.onboardingVersion) || 1);
 
     let updatedSession = existing;
     if (existing) {
-      updatedSession = await prisma.novaMiningSession.update({
-        where: { id: existing.id },
-        data: { adSupported: enabled },
-      });
+      if (!tierInfo.canMine && existing.isActive) {
+        updatedSession = await prisma.novaMiningSession.update({
+          where: { id: existing.id },
+          data: { isActive: false, adSupported: false, adTier: 'none', endTime: new Date() },
+        });
+      } else {
+        updatedSession = await prisma.novaMiningSession.update({
+          where: { id: existing.id },
+          data: { adSupported: tierInfo.canMine, adTier: tierInfo.tier },
+        });
+      }
     }
 
-    emitToAdmin('nova:session-updated', { accountId: updatedAccount.id, adSupported: enabled });
+    emitToAdmin('nova:session-updated', { accountId: updatedAccount.id, adTier: tierInfo.tier, isActive: Boolean(updatedSession?.isActive) });
 
     res.json({
-      adMiningOptIn: updatedAccount.adMiningOptIn,
-      adSupported: enabled,
+      adNotificationEnabled: updatedAccount.adNotificationEnabled,
+      adOverlayEnabled: updatedAccount.adOverlayEnabled,
+      devicePermissionGranted: updatedAccount.devicePermissionGranted,
+      onboardingCompletedVersion: updatedAccount.onboardingCompletedVersion,
+      needsOnboarding,
+      adTier: tierInfo.tier,
+      activeMultiplier: tierInfo.multiplier,
+      canStartMining: tierInfo.canMine && !needsOnboarding,
       session: updatedSession ? withLegacyId(updatedSession) : null,
       balance: updatedAccount.balance,
     });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function toggleAdMining(req, res, next) {
+  req.body = {
+    adNotificationEnabled: Boolean(req.body?.enabled),
+    adOverlayEnabled: Boolean(req.body?.enabled),
+    completeOnboarding: Boolean(req.body?.enabled),
+  };
+  return updatePermissions(req, res, next);
+}
+
+async function getUserNotifications(req, res, next) {
+  try {
+    const email = req.novaAccount.email;
+    const all = await prisma.novaNotification.findMany({
+      where: { isActive: true },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+    const visible = all.filter((n) => !n.targetEmail || n.targetEmail.toLowerCase() === email);
+    const readIds = new Set(Array.isArray(req.novaAccount.readNotificationIds) ? req.novaAccount.readNotificationIds : []);
+    const notifications = visible.map((n) => ({
+      ...withLegacyId(n),
+      isRead: readIds.has(n.id),
+    }));
+    const unreadCount = notifications.filter((n) => !n.isRead).length;
+    res.json({ notifications, unreadCount });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function markNotificationsRead(req, res, next) {
+  try {
+    const { ids, markAll } = req.body || {};
+    const existing = new Set(Array.isArray(req.novaAccount.readNotificationIds) ? req.novaAccount.readNotificationIds : []);
+    if (markAll) {
+      const all = await prisma.novaNotification.findMany({ where: { isActive: true }, select: { id: true } });
+      all.forEach((n) => existing.add(n.id));
+    } else if (Array.isArray(ids)) {
+      ids.forEach((id) => existing.add(String(id)));
+    }
+    const readList = Array.from(existing);
+    await prisma.novaAccount.update({
+      where: { id: req.novaAccount.id },
+      data: { readNotificationIds: readList },
+    });
+    res.json({ ok: true, readCount: readList.length });
   } catch (err) {
     next(err);
   }
@@ -1057,6 +1212,13 @@ async function adminUpdateConfig(req, res, next) {
     if (b.miningRatePerMin !== undefined) data.miningRatePerMin = Math.max(0, Number(b.miningRatePerMin));
     if (b.miningRate !== undefined && b.miningRatePerMin === undefined) data.miningRatePerMin = Math.max(0, Number(b.miningRate));
     if (b.adBoostMultiplier !== undefined) data.adBoostMultiplier = Math.max(1, Number(b.adBoostMultiplier));
+    if (b.singleAdTierMultiplier !== undefined) data.singleAdTierMultiplier = Math.max(1, Number(b.singleAdTierMultiplier));
+    if (b.dualAdTierMultiplier !== undefined) data.dualAdTierMultiplier = Math.max(1, Number(b.dualAdTierMultiplier));
+    if (b.bumpOnboardingVersion === true) {
+      data.onboardingVersion = (Number(config.onboardingVersion) || 1) + 1;
+    } else if (b.onboardingVersion !== undefined) {
+      data.onboardingVersion = Math.max(1, Math.round(Number(b.onboardingVersion)));
+    }
     if (b.adCostPerMinuteUsd !== undefined) data.adCostPerMinuteUsd = Math.max(0, Number(b.adCostPerMinuteUsd));
     if (b.adUserSharePercent !== undefined) data.adUserSharePercent = Math.min(100, Math.max(0, Number(b.adUserSharePercent)));
     if (b.estimatedSessionMinutes !== undefined) data.estimatedSessionMinutes = Math.max(1, Math.round(Number(b.estimatedSessionMinutes)));
@@ -1403,7 +1565,9 @@ async function adminAddAd(req, res, next) {
       data: {
         title: b.title || 'Sponsored Ad',
         network: b.network || 'Third-Party Sponsor',
+        mediaType: b.mediaType || (b.videoUrl ? 'video' : b.imageUrl ? 'image' : b.code && b.code.includes('<') ? 'script' : 'text'),
         imageUrl: b.imageUrl || null,
+        videoUrl: b.videoUrl || null,
         targetUrl: b.targetUrl || null,
         code: b.code || null,
         displayPages: pages,
@@ -1428,7 +1592,9 @@ async function adminUpdateAd(req, res, next) {
     const data = {};
     if (b.title !== undefined) data.title = b.title;
     if (b.network !== undefined) data.network = b.network;
+    if (b.mediaType !== undefined) data.mediaType = b.mediaType;
     if (b.imageUrl !== undefined) data.imageUrl = b.imageUrl;
+    if (b.videoUrl !== undefined) data.videoUrl = b.videoUrl;
     if (b.targetUrl !== undefined) data.targetUrl = b.targetUrl;
     if (b.code !== undefined) data.code = b.code;
     if (b.position !== undefined) data.position = b.position;
@@ -1551,14 +1717,86 @@ async function adminDeleteExternalWallet(req, res, next) {
   }
 }
 
+async function adminListNotifications(req, res, next) {
+  try {
+    const notifications = await prisma.novaNotification.findMany({ orderBy: { createdAt: 'desc' }, take: 100 });
+    res.json({ notifications: notifications.map(withLegacyId) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminCreateNotification(req, res, next) {
+  try {
+    const { title, message, category = 'update', priority = 'normal', actionLabel, actionUrl, targetEmail, isActive = true } = req.body || {};
+    if (!title || !message) return res.status(400).json({ error: 'Title and message are required.' });
+
+    const cleanTarget = targetEmail && String(targetEmail).trim() ? String(targetEmail).trim().toLowerCase() : null;
+    const note = await prisma.novaNotification.create({
+      data: {
+        title: String(title).trim(),
+        message: String(message).trim(),
+        category,
+        priority,
+        actionLabel: actionLabel ? String(actionLabel).trim() : null,
+        actionUrl: actionUrl ? String(actionUrl).trim() : null,
+        targetEmail: cleanTarget,
+        isActive: Boolean(isActive),
+      },
+    });
+
+    if (cleanTarget) {
+      const targetAcc = await prisma.novaAccount.findUnique({ where: { email: cleanTarget }, select: { id: true } });
+      if (targetAcc) emitToNovaAccount(targetAcc.id, 'nova:notification', withLegacyId(note));
+    } else {
+      emitAll('nova:notification', withLegacyId(note));
+    }
+
+    res.status(201).json({ notification: withLegacyId(note) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminUpdateNotification(req, res, next) {
+  try {
+    const id = asId(req.params.id);
+    const b = req.body || {};
+    const data = {};
+    if (b.title !== undefined) data.title = b.title;
+    if (b.message !== undefined) data.message = b.message;
+    if (b.category !== undefined) data.category = b.category;
+    if (b.priority !== undefined) data.priority = b.priority;
+    if (b.actionLabel !== undefined) data.actionLabel = b.actionLabel;
+    if (b.actionUrl !== undefined) data.actionUrl = b.actionUrl;
+    if (b.isActive !== undefined) data.isActive = Boolean(b.isActive);
+    const updated = await prisma.novaNotification.update({ where: { id }, data });
+    res.json({ notification: withLegacyId(updated) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminDeleteNotification(req, res, next) {
+  try {
+    await prisma.novaNotification.delete({ where: { id: asId(req.params.id) } });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getPublicConfig,
   getProfile,
   getMiningSession,
   startMining,
   syncMining,
+  updatePermissions,
   toggleAdMining,
   stopMining,
+  getUserNotifications,
+  markNotificationsRead,
   buyBoost,
   getWallet,
   attachExternalWallet,
@@ -1601,4 +1839,8 @@ module.exports = {
   adminAddExternalWallet,
   adminToggleExternalWallet,
   adminDeleteExternalWallet,
+  adminListNotifications,
+  adminCreateNotification,
+  adminUpdateNotification,
+  adminDeleteNotification,
 };

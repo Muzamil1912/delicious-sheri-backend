@@ -43,4 +43,9 @@ router.post('/wallets', ctrl.adminAddExternalWallet);
 router.put('/wallets/:id/toggle', ctrl.adminToggleExternalWallet);
 router.delete('/wallets/:id', ctrl.adminDeleteExternalWallet);
 
+router.get('/notifications', ctrl.adminListNotifications);
+router.post('/notifications', ctrl.adminCreateNotification);
+router.put('/notifications/:id', ctrl.adminUpdateNotification);
+router.delete('/notifications/:id', ctrl.adminDeleteNotification);
+
 module.exports = router;

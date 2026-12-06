@@ -447,6 +447,9 @@ model NovaConfig {
   coinValuePkr             Float    @default(28.0)
   miningRatePerMin         Float    @default(0.002)
   adBoostMultiplier        Float    @default(2.5)
+  singleAdTierMultiplier   Float    @default(1.5)
+  dualAdTierMultiplier     Float    @default(3.0)
+  onboardingVersion        Int      @default(1)
   adCostPerMinuteUsd       Float    @default(0.015)
   adUserSharePercent       Float    @default(60)
   estimatedSessionMinutes  Int      @default(60)
@@ -484,6 +487,11 @@ model NovaAccount {
   attachedWallet        Json?
   activeBoosts          Json?
   adMiningOptIn         Boolean  @default(false)
+  adNotificationEnabled Boolean  @default(false)
+  adOverlayEnabled      Boolean  @default(false)
+  devicePermissionGranted Boolean @default(false)
+  onboardingCompletedVersion Int @default(0)
+  readNotificationIds   Json?
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt
 }
@@ -493,6 +501,7 @@ model NovaMiningSession {
   accountId          String    @unique @db.ObjectId
   isActive           Boolean   @default(false)
   adSupported        Boolean   @default(false)
+  adTier             String    @default("none") // none | single | dual
   startTime          DateTime  @default(now())
   lastSyncedAt       DateTime  @default(now())
   endTime            DateTime?
@@ -542,7 +551,9 @@ model NovaAd {
   id            String   @id @default(auto()) @map("_id") @db.ObjectId
   title         String
   network       String?  @default("Third-Party Sponsor")
+  mediaType     String   @default("image") // image | video | script | text
   imageUrl      String?
+  videoUrl      String?
   targetUrl     String?
   code          String?
   displayPages  Json?
@@ -576,4 +587,19 @@ model NovaSurveyResponse {
   response     String
   reward       Float
   createdAt    DateTime @default(now())
+}
+
+model NovaNotification {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  title       String
+  message     String
+  category    String   @default("update") // update | announcement | reward | maintenance | promo
+  priority    String   @default("normal") // normal | high | urgent
+  actionLabel String?
+  actionUrl   String?
+  targetEmail String? // null = broadcast to all Nova users
+  isActive    Boolean  @default(true)
+  createdBy   String?  @default("admin")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 }
