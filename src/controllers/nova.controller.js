@@ -949,15 +949,30 @@ async function buyProduct(req, res, next) {
   }
 }
 
+function normalizePageAliases(raw) {
+  const val = String(raw || '').trim().toLowerCase().replace(/^\/+/, '');
+  if (!val || val === 'home' || val === 'index') return ['home', 'all', '*'];
+  if (val === 'updates' || val === 'notifications') return ['notifications', 'updates'];
+  if (val === 'referrals' || val === 'referral') return ['referral', 'referrals'];
+  if (val === 'storemining' || val === 'mining') return [val, 'mining'];
+  return [val];
+}
+
 async function getPageAds(req, res, next) {
   try {
     await getOrCreateNovaConfig();
     const page = req.params.page || req.query.page || '';
+    const requestedAliases = normalizePageAliases(page);
     const ads = await prisma.novaAd.findMany({ where: { isActive: true }, orderBy: { createdAt: 'desc' } });
     const filtered = ads.filter((ad) => {
       if (!page) return true;
       const pages = Array.isArray(ad.displayPages) ? ad.displayPages : [];
-      return pages.length === 0 || pages.some((p) => String(p).toLowerCase() === String(page).toLowerCase());
+      if (pages.length === 0) return true;
+      return pages.some((p) => {
+        const clean = String(p || '').trim().toLowerCase().replace(/^\/+/, '');
+        if (clean === 'all' || clean === 'all pages' || clean === '*') return true;
+        return requestedAliases.includes(clean);
+      });
     });
     res.json(filtered.map(withLegacyId));
   } catch (err) {
@@ -1551,12 +1566,28 @@ async function adminListAds(req, res, next) {
   }
 }
 
+function resolveAdMediaType(b) {
+  const hasVideo = Boolean(b.videoUrl && String(b.videoUrl).trim());
+  const hasImage = Boolean(b.imageUrl && String(b.imageUrl).trim());
+  const rawCode = String(b.code || '').trim();
+  const looksLikeScriptOrHtml =
+    /<(script|ins|iframe|div|a|img|noscript|object|embed|style)\b|atOptions|document\.write|adsbygoogle|^https?:\/\/\S+$/i.test(rawCode);
+
+  if (b.mediaType === 'video' && hasVideo) return 'video';
+  if (b.mediaType === 'image' && hasImage) return 'image';
+  if (hasVideo) return 'video';
+  if (hasImage) return 'image';
+  if (b.mediaType === 'script' || looksLikeScriptOrHtml) return 'script';
+  if (b.mediaType === 'text' || rawCode) return 'text';
+  return 'script';
+}
+
 async function adminAddAd(req, res, next) {
   try {
     const b = req.body || {};
     const pages = Array.isArray(b.displayPages)
       ? b.displayPages
-      : String(b.displayPages || 'Dashboard, Mining, Wallet, StoreMining')
+      : String(b.displayPages || 'All, Dashboard, Mining, Wallet, StoreMining')
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean);
@@ -1565,7 +1596,7 @@ async function adminAddAd(req, res, next) {
       data: {
         title: b.title || 'Sponsored Ad',
         network: b.network || 'Third-Party Sponsor',
-        mediaType: b.mediaType || (b.videoUrl ? 'video' : b.imageUrl ? 'image' : b.code && b.code.includes('<') ? 'script' : 'text'),
+        mediaType: resolveAdMediaType(b),
         imageUrl: b.imageUrl || null,
         videoUrl: b.videoUrl || null,
         targetUrl: b.targetUrl || null,
@@ -1592,11 +1623,16 @@ async function adminUpdateAd(req, res, next) {
     const data = {};
     if (b.title !== undefined) data.title = b.title;
     if (b.network !== undefined) data.network = b.network;
-    if (b.mediaType !== undefined) data.mediaType = b.mediaType;
     if (b.imageUrl !== undefined) data.imageUrl = b.imageUrl;
     if (b.videoUrl !== undefined) data.videoUrl = b.videoUrl;
     if (b.targetUrl !== undefined) data.targetUrl = b.targetUrl;
     if (b.code !== undefined) data.code = b.code;
+    if (b.mediaType !== undefined) {
+      data.mediaType =
+        b.imageUrl !== undefined || b.videoUrl !== undefined || b.code !== undefined
+          ? resolveAdMediaType(b)
+          : b.mediaType;
+    }
     if (b.position !== undefined) data.position = b.position;
     if (b.cpmRateUsd !== undefined) data.cpmRateUsd = Number(b.cpmRateUsd);
     if (b.costPerMinUsd !== undefined) data.costPerMinUsd = Number(b.costPerMinUsd);
