@@ -951,10 +951,11 @@ async function buyProduct(req, res, next) {
 
 function normalizePageAliases(raw) {
   const val = String(raw || '').trim().toLowerCase().replace(/^\/+/, '');
-  if (!val || val === 'home' || val === 'index') return ['home', 'all', '*'];
+  if (!val || val === 'home' || val === 'index') return ['home', 'store', 'all', '*'];
   if (val === 'updates' || val === 'notifications') return ['notifications', 'updates'];
   if (val === 'referrals' || val === 'referral') return ['referral', 'referrals'];
-  if (val === 'storemining' || val === 'mining') return [val, 'mining'];
+  if (val === 'storemining' || val === 'mining' || val === 'nova-mining') return [val, 'mining', 'storemining', 'store'];
+  if (val === 'shop' || val === 'product' || val === 'cart' || val === 'checkout') return [val, 'store'];
   return [val];
 }
 
@@ -1570,14 +1571,21 @@ function resolveAdMediaType(b) {
   const hasVideo = Boolean(b.videoUrl && String(b.videoUrl).trim());
   const hasImage = Boolean(b.imageUrl && String(b.imageUrl).trim());
   const rawCode = String(b.code || '').trim();
+  const rawTarget = String(b.targetUrl || '').trim();
+  const isPureJsUrl = /^https?:\/\/\S+\.js(\?.*)?$/i.test(rawCode) || /bicea\.org|invoke\.js|pagead2\.googlesyndication/i.test(rawCode);
   const looksLikeScriptOrHtml =
-    /<(script|ins|iframe|div|a|img|noscript|object|embed|style)\b|atOptions|document\.write|adsbygoogle|^https?:\/\/\S+$/i.test(rawCode);
+    /<(script|ins|div|a|img|noscript|object|embed|style)\b|atOptions|document\.write|adsbygoogle/i.test(rawCode) || isPureJsUrl;
+  const looksLikeIframeTag = /<iframe\b/i.test(rawCode);
+  const looksLikeEmbedUrl = /^https?:\/\/\S+$/i.test(rawCode) && !isPureJsUrl;
 
   if (b.mediaType === 'video' && hasVideo) return 'video';
   if (b.mediaType === 'image' && hasImage) return 'image';
   if (hasVideo) return 'video';
   if (hasImage) return 'image';
-  if (b.mediaType === 'script' || looksLikeScriptOrHtml) return 'script';
+  if (b.mediaType === 'iframe' && (looksLikeIframeTag || looksLikeEmbedUrl || rawTarget)) return 'iframe';
+  if (looksLikeScriptOrHtml) return 'script';
+  if (looksLikeIframeTag || looksLikeEmbedUrl) return 'iframe';
+  if (b.mediaType === 'script' || b.mediaType === 'iframe') return b.mediaType;
   if (b.mediaType === 'text' || rawCode) return 'text';
   return 'script';
 }
