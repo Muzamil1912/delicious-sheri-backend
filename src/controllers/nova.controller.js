@@ -962,7 +962,8 @@ function enforceHttpsUrl(raw) {
 function upgradeAdHtmlToHttps(raw) {
   let s = String(raw || '');
   if (!s) return null;
-  s = s.replace(/(["'=:\s])\/\/([a-z0-9.-]+\.[a-z]{2,})/gi, '$1https://$2');
+  s = s.replace(/(?:https?:){2,}\/\//gi, 'https://');
+  s = s.replace(/(^|["'=\s,(])\/\/([a-z0-9.-]+\.[a-z]{2,})/gi, '$1https://$2');
   s = s.replace(/http:\/\/(?!(?:localhost|127\.0\.0\.1)(?:[:/]|$))/gi, 'https://');
   return s;
 }
