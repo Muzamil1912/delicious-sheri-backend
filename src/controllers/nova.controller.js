@@ -1597,6 +1597,13 @@ async function adminListAds(req, res, next) {
   }
 }
 
+function isDirectOfferUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!/^https?:\/\/\S+$/i.test(s)) return false;
+  if (/\.js(\?.*)?$/i.test(s) || /bicea\.org|invoke\.js|pagead2\.googlesyndication/i.test(s)) return false;
+  return /\/[0-9]{1,3}\/[a-f0-9]{16,}/i.test(s) || /profitablecpmrate|highperformanceformat|effectivegatecpm|asiafilm/i.test(s);
+}
+
 function resolveAdMediaType(b) {
   const hasVideo = Boolean(b.videoUrl && String(b.videoUrl).trim());
   const hasImage = Boolean(b.imageUrl && String(b.imageUrl).trim());
@@ -1606,12 +1613,14 @@ function resolveAdMediaType(b) {
   const looksLikeScriptOrHtml =
     /<(script|ins|div|a|img|noscript|object|embed|style)\b|atOptions|document\.write|adsbygoogle/i.test(rawCode) || isPureJsUrl;
   const looksLikeIframeTag = /<iframe\b/i.test(rawCode);
-  const looksLikeEmbedUrl = /^https?:\/\/\S+$/i.test(rawCode) && !isPureJsUrl;
+  const directOffer = isDirectOfferUrl(rawCode);
+  const looksLikeEmbedUrl = /^https?:\/\/\S+$/i.test(rawCode) && !isPureJsUrl && !directOffer;
 
   if (b.mediaType === 'video' && hasVideo) return 'video';
   if (b.mediaType === 'image' && hasImage) return 'image';
   if (hasVideo) return 'video';
   if (hasImage) return 'image';
+  if (directOffer) return 'text';
   if (b.mediaType === 'iframe' && (looksLikeIframeTag || looksLikeEmbedUrl || rawTarget)) return 'iframe';
   if (looksLikeScriptOrHtml) return 'script';
   if (looksLikeIframeTag || looksLikeEmbedUrl) return 'iframe';
