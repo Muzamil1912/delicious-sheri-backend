@@ -949,6 +949,35 @@ async function buyProduct(req, res, next) {
   }
 }
 
+function enforceHttpsUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (s.startsWith('//')) return `https:${s}`;
+  if (/^http:\/\/(?!(?:localhost|127\.0\.0\.1)(?:[:/]|$))/i.test(s)) {
+    return s.replace(/^http:\/\//i, 'https://');
+  }
+  return s;
+}
+
+function upgradeAdHtmlToHttps(raw) {
+  let s = String(raw || '');
+  if (!s) return null;
+  s = s.replace(/(["'=:\s])\/\/([a-z0-9.-]+\.[a-z]{2,})/gi, '$1https://$2');
+  s = s.replace(/http:\/\/(?!(?:localhost|127\.0\.0\.1)(?:[:/]|$))/gi, 'https://');
+  return s;
+}
+
+function formatAdSafe(ad) {
+  const mapped = withLegacyId(ad);
+  return {
+    ...mapped,
+    imageUrl: mapped.imageUrl ? enforceHttpsUrl(mapped.imageUrl) : null,
+    videoUrl: mapped.videoUrl ? enforceHttpsUrl(mapped.videoUrl) : null,
+    targetUrl: mapped.targetUrl ? enforceHttpsUrl(mapped.targetUrl) : null,
+    code: mapped.code ? upgradeAdHtmlToHttps(mapped.code) : null,
+  };
+}
+
 function normalizePageAliases(raw) {
   const val = String(raw || '').trim().toLowerCase().replace(/^\/+/, '');
   if (!val || val === 'home' || val === 'index') return ['home', 'store', 'all', '*'];
@@ -975,7 +1004,7 @@ async function getPageAds(req, res, next) {
         return requestedAliases.includes(clean);
       });
     });
-    res.json(filtered.map(withLegacyId));
+    res.json(filtered.map(formatAdSafe));
   } catch (err) {
     next(err);
   }
@@ -1561,7 +1590,7 @@ async function adminListAds(req, res, next) {
   try {
     await getOrCreateNovaConfig();
     const ads = await prisma.novaAd.findMany({ orderBy: { createdAt: 'desc' } });
-    res.json({ ads: ads.map(withLegacyId) });
+    res.json({ ads: ads.map(formatAdSafe) });
   } catch (err) {
     next(err);
   }
@@ -1605,10 +1634,10 @@ async function adminAddAd(req, res, next) {
         title: b.title || 'Sponsored Ad',
         network: b.network || 'Third-Party Sponsor',
         mediaType: resolveAdMediaType(b),
-        imageUrl: b.imageUrl || null,
-        videoUrl: b.videoUrl || null,
-        targetUrl: b.targetUrl || null,
-        code: b.code || null,
+        imageUrl: enforceHttpsUrl(b.imageUrl),
+        videoUrl: enforceHttpsUrl(b.videoUrl),
+        targetUrl: enforceHttpsUrl(b.targetUrl),
+        code: upgradeAdHtmlToHttps(b.code),
         displayPages: pages,
         position: b.position || 'top',
         cpmRateUsd: Number(b.cpmRateUsd) || 2.5,
@@ -1618,7 +1647,7 @@ async function adminAddAd(req, res, next) {
         isActive: b.isActive ?? true,
       },
     });
-    res.status(201).json({ ad: withLegacyId(ad) });
+    res.status(201).json({ ad: formatAdSafe(ad) });
   } catch (err) {
     next(err);
   }
@@ -1631,10 +1660,10 @@ async function adminUpdateAd(req, res, next) {
     const data = {};
     if (b.title !== undefined) data.title = b.title;
     if (b.network !== undefined) data.network = b.network;
-    if (b.imageUrl !== undefined) data.imageUrl = b.imageUrl;
-    if (b.videoUrl !== undefined) data.videoUrl = b.videoUrl;
-    if (b.targetUrl !== undefined) data.targetUrl = b.targetUrl;
-    if (b.code !== undefined) data.code = b.code;
+    if (b.imageUrl !== undefined) data.imageUrl = enforceHttpsUrl(b.imageUrl);
+    if (b.videoUrl !== undefined) data.videoUrl = enforceHttpsUrl(b.videoUrl);
+    if (b.targetUrl !== undefined) data.targetUrl = enforceHttpsUrl(b.targetUrl);
+    if (b.code !== undefined) data.code = upgradeAdHtmlToHttps(b.code);
     if (b.mediaType !== undefined) {
       data.mediaType =
         b.imageUrl !== undefined || b.videoUrl !== undefined || b.code !== undefined
@@ -1652,7 +1681,7 @@ async function adminUpdateAd(req, res, next) {
     }
 
     const ad = await prisma.novaAd.update({ where: { id }, data });
-    res.json({ ad: withLegacyId(ad) });
+    res.json({ ad: formatAdSafe(ad) });
   } catch (err) {
     next(err);
   }
