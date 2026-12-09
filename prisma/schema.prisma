@@ -463,6 +463,13 @@ model NovaConfig {
   platformAdRetainedUsd    Float    @default(0)
   externalWallets          Json?
   boostPackages            Json?
+  adNetworksConfig         Json?
+  entryPopupEnabled        Boolean  @default(true)
+  entryPopupVersion        Int      @default(1)
+  entryPopupTitle          String   @default("Welcome to NexVora Cloud Mining")
+  entryPopupMessage        String   @default("Enable sponsor ads on your session to unlock boosted NVX cloud mining speeds.")
+  entryPopupAllowAdToggle  Boolean  @default(true)
+  entryPopupCtaLabel       String   @default("Continue & Enable Ads")
   updatedAt                DateTime @updatedAt
 }
 

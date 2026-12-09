@@ -15,6 +15,12 @@ const DEFAULT_EXTERNAL_WALLETS = [
   { id: 'ext-trust', name: 'Trust Wallet', network: 'BEP-20 / BSC', icon: 'Shield', isActive: true },
 ];
 
+const DEFAULT_AD_NETWORKS = [
+  { id: 'google-adsense', name: 'Google AdSense', key: 'google', enabled: true, customUrl: '', defaultScript: '', notes: 'Google AdSense (<ins class="adsbygoogle"> + client script)' },
+  { id: 'adsterra', name: 'Adsterra', key: 'adsterra', enabled: true, customUrl: '', defaultScript: '', notes: 'Adsterra (atOptions banner, native, social bar, or direct link)' },
+  { id: 'custom', name: 'Custom Network', key: 'custom', enabled: true, customUrl: '', defaultScript: '', notes: 'Custom third-party script, iframe embed, banner, or sponsor URL' },
+];
+
 function withLegacyId(row) {
   if (!row) return row;
   return { ...row, _id: row.id };
@@ -147,6 +153,21 @@ function formatPublicConfig(config) {
     },
     externalWallets: Array.isArray(config.externalWallets) ? config.externalWallets : DEFAULT_EXTERNAL_WALLETS,
     boostPackages: Array.isArray(config.boostPackages) ? config.boostPackages : DEFAULT_BOOST_PACKAGES,
+    adNetworksConfig: Array.isArray(config.adNetworksConfig) && config.adNetworksConfig.length > 0 ? config.adNetworksConfig : DEFAULT_AD_NETWORKS,
+    entryPopup: {
+      enabled: config.entryPopupEnabled !== false,
+      version: Number(config.entryPopupVersion) || 1,
+      title: config.entryPopupTitle || 'Welcome to NexVora Cloud Mining',
+      message: config.entryPopupMessage || 'Enable sponsor ads on your session to unlock boosted NVX cloud mining speeds.',
+      allowAdToggle: config.entryPopupAllowAdToggle !== false,
+      ctaLabel: config.entryPopupCtaLabel || 'Continue & Enable Ads',
+    },
+    entryPopupEnabled: config.entryPopupEnabled !== false,
+    entryPopupVersion: Number(config.entryPopupVersion) || 1,
+    entryPopupTitle: config.entryPopupTitle || 'Welcome to NexVora Cloud Mining',
+    entryPopupMessage: config.entryPopupMessage || 'Enable sponsor ads on your session to unlock boosted NVX cloud mining speeds.',
+    entryPopupAllowAdToggle: config.entryPopupAllowAdToggle !== false,
+    entryPopupCtaLabel: config.entryPopupCtaLabel || 'Continue & Enable Ads',
     adBoostMultiplier,
     singleAdTierMultiplier,
     dualAdTierMultiplier,
@@ -991,11 +1012,20 @@ function normalizePageAliases(raw) {
 
 async function getPageAds(req, res, next) {
   try {
-    await getOrCreateNovaConfig();
+    const config = await getOrCreateNovaConfig();
     const page = req.params.page || req.query.page || '';
     const requestedAliases = normalizePageAliases(page);
+    const networks = Array.isArray(config.adNetworksConfig) && config.adNetworksConfig.length > 0
+      ? config.adNetworksConfig
+      : DEFAULT_AD_NETWORKS;
+    const disabledNetNames = new Set(
+      networks.filter((n) => n && n.enabled === false).map((n) => String(n.name || n.key || '').trim().toLowerCase())
+    );
+
     const ads = await prisma.novaAd.findMany({ where: { isActive: true }, orderBy: { createdAt: 'desc' } });
     const filtered = ads.filter((ad) => {
+      const net = String(ad.network || '').trim().toLowerCase();
+      if (net && net !== 'all' && disabledNetNames.has(net)) return false;
       if (!page) return true;
       const pages = Array.isArray(ad.displayPages) ? ad.displayPages : [];
       if (pages.length === 0) return true;
@@ -1005,7 +1035,34 @@ async function getPageAds(req, res, next) {
         return requestedAliases.includes(clean);
       });
     });
-    res.json(filtered.map(formatAdSafe));
+
+    const out = filtered.map(formatAdSafe);
+
+    // Append enabled network defaults that have customUrl or defaultScript configured as fallback rotation slots
+    for (const net of networks) {
+      if (!net || net.enabled === false) continue;
+      const rawScript = upgradeAdHtmlToHttps(net.defaultScript || '');
+      const rawUrl = enforceHttpsUrl(net.customUrl || '');
+      if (!rawScript && !rawUrl) continue;
+      const alreadyHas = out.some((a) => String(a.network || '').trim().toLowerCase() === String(net.name || '').trim().toLowerCase());
+      if (!alreadyHas) {
+        out.push(
+          formatAdSafe({
+            id: `net-${net.id || net.key}`,
+            title: `${net.name} Slot`,
+            network: net.name,
+            mediaType: resolveAdMediaType({ code: rawScript || rawUrl, targetUrl: rawUrl }),
+            targetUrl: rawUrl,
+            code: rawScript || rawUrl,
+            displayPages: ['All'],
+            position: net.position || 'middle',
+            isActive: true,
+          })
+        );
+      }
+    }
+
+    res.json(out);
   } catch (err) {
     next(err);
   }
@@ -1013,6 +1070,9 @@ async function getPageAds(req, res, next) {
 
 async function trackAdEvent(req, res, next) {
   try {
+    if (String(req.params.id || '').startsWith('net-')) {
+      return res.json({ ok: true, virtual: true });
+    }
     const id = asId(req.params.id);
     const eventType = req.body?.event === 'click' ? 'click' : 'impression';
     const ad = await prisma.novaAd.findUnique({ where: { id } });
@@ -1274,6 +1334,28 @@ async function adminUpdateConfig(req, res, next) {
     if (b.basicMiningEnabled !== undefined) data.basicMiningEnabled = Boolean(b.basicMiningEnabled);
     if (b.adMiningEnabled !== undefined) data.adMiningEnabled = Boolean(b.adMiningEnabled);
     if (b.features?.basicMining !== undefined && b.basicMiningEnabled === undefined) data.basicMiningEnabled = Boolean(b.features.basicMining);
+    if (Array.isArray(b.adNetworksConfig)) {
+      data.adNetworksConfig = b.adNetworksConfig.map((n) => ({
+        id: String(n.id || n.key || n.name || 'custom').toLowerCase().replace(/\s+/g, '-'),
+        name: String(n.name || 'Custom Network').trim(),
+        key: String(n.key || n.id || 'custom').trim().toLowerCase(),
+        enabled: n.enabled !== false,
+        customUrl: enforceHttpsUrl(n.customUrl) || '',
+        defaultScript: upgradeAdHtmlToHttps(n.defaultScript) || '',
+        position: String(n.position || 'middle'),
+        notes: String(n.notes || ''),
+      }));
+    }
+    if (b.entryPopupEnabled !== undefined) data.entryPopupEnabled = Boolean(b.entryPopupEnabled);
+    if (b.entryPopupTitle !== undefined) data.entryPopupTitle = String(b.entryPopupTitle).trim();
+    if (b.entryPopupMessage !== undefined) data.entryPopupMessage = String(b.entryPopupMessage).trim();
+    if (b.entryPopupAllowAdToggle !== undefined) data.entryPopupAllowAdToggle = Boolean(b.entryPopupAllowAdToggle);
+    if (b.entryPopupCtaLabel !== undefined) data.entryPopupCtaLabel = String(b.entryPopupCtaLabel).trim();
+    if (b.bumpEntryPopupVersion === true) {
+      data.entryPopupVersion = (Number(config.entryPopupVersion) || 1) + 1;
+    } else if (b.entryPopupVersion !== undefined) {
+      data.entryPopupVersion = Math.max(1, Math.round(Number(b.entryPopupVersion)));
+    }
 
     const updated = await prisma.novaConfig.update({ where: { id: config.id }, data });
     res.json({ config: formatPublicConfig(updated) });
