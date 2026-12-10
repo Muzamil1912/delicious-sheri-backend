@@ -441,6 +441,7 @@ model Review {
 model NovaConfig {
   id                       String   @id @default(auto()) @map("_id") @db.ObjectId
   key                      String   @unique @default("main")
+  hubBrand                 String   @default("NexVora")
   coinName                 String   @default("Nexvora")
   coinSymbol               String   @default("NVX")
   coinValueUsd             Float    @default(0.10)
@@ -449,6 +450,9 @@ model NovaConfig {
   adBoostMultiplier        Float    @default(2.5)
   singleAdTierMultiplier   Float    @default(1.5)
   dualAdTierMultiplier     Float    @default(3.0)
+  maxMiningMultiplier      Float    @default(3.0)
+  maxMiningRatePerMin      Float    @default(0.015)
+  adShareSpeedWeight       Float    @default(0)
   onboardingVersion        Int      @default(1)
   adCostPerMinuteUsd       Float    @default(0.015)
   adUserSharePercent       Float    @default(60)

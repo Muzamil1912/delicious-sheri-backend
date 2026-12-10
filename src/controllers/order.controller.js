@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const { z } = require('zod');
 const prisma = require('../utils/db');
 const { asId } = require('../utils/ids');
@@ -111,11 +112,17 @@ async function createOrder(req, res, next) {
   try {
     const data = createOrderSchema.parse(req.body);
     data.paymentMethod = data.paymentMethod.toLowerCase();
-    if (data.paymentMethod !== 'cod') {
+    const isNvxPay = data.paymentMethod === 'nvx' || data.paymentMethod === 'nova_coin';
+    if (isNvxPay) data.paymentMethod = 'nvx';
+
+    if (data.paymentMethod !== 'cod' && !isNvxPay) {
       const config = await prisma.paymentMethodConfig.findUnique({ where: { method: data.paymentMethod } });
       if (!config || !config.isEnabled) {
         return res.status(400).json({ error: 'Selected payment method is not enabled.' });
       }
+    }
+    if (isNvxPay && !req.user?.email) {
+      return res.status(401).json({ error: 'Sign in first to pay with NexVora (NVX) coins, or select Cash on Delivery / PKR payment.' });
     }
     const paymentDetails = sanitizePaymentDetails(data.paymentMethod, data.paymentDetails);
     if (!req.user && !data.guestEmail) {
@@ -221,6 +228,50 @@ async function createOrder(req, res, next) {
     ];
 
     const order = await prisma.$transaction(async (tx) => {
+      let nvxTxHash = null;
+      let requiredNvx = 0;
+      if (isNvxPay) {
+        const novaCfg = await tx.novaConfig.findUnique({ where: { key: 'main' } });
+        const coinValuePkr = Math.max(0.01, Number(novaCfg?.coinValuePkr) || 28);
+        const coinValueUsd = Math.max(0.0001, Number(novaCfg?.coinValueUsd) || 0.1);
+        requiredNvx = Number((total / coinValuePkr).toFixed(4));
+        const userEmail = String(req.user.email).trim().toLowerCase();
+        const nvxAcc = await tx.novaAccount.findUnique({ where: { email: userEmail } });
+        if (!nvxAcc) {
+          throw Object.assign(
+            new Error('No NexVora (NVX) account found for your email. Switch to PKR / Cash on Delivery or create a NexVora wallet first.'),
+            { status: 400 }
+          );
+        }
+        const debited = await tx.novaAccount.updateMany({
+          where: { id: nvxAcc.id, balance: { gte: requiredNvx } },
+          data: { balance: { decrement: requiredNvx } },
+        });
+        if (!debited || debited.count === 0) {
+          throw Object.assign(
+            new Error(`Insufficient NVX balance (need ${requiredNvx.toFixed(4)} NVX, you have ${Number(nvxAcc.balance || 0).toFixed(4)} NVX). Choose Cash on Delivery / PKR payment instead.`),
+            { status: 400 }
+          );
+        }
+        nvxTxHash = `NVX-ORD-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+        await tx.novaTransaction.create({
+          data: {
+            accountId: nvxAcc.id,
+            accountEmail: nvxAcc.email,
+            accountName: nvxAcc.name,
+            type: 'store_spend',
+            amount: requiredNvx,
+            currency: 'NVX',
+            usdValue: requiredNvx * coinValueUsd,
+            status: 'completed',
+            source: nvxAcc.walletAddress,
+            destination: 'Delicious Sheri Store Checkout',
+            txHash: nvxTxHash,
+            note: `Paid Rs ${total.toLocaleString()} (${requiredNvx} NVX) at checkout`,
+          },
+        });
+      }
+
       const created = await tx.order.create({
         data: {
           orderNumber: generateOrderNumber(),
@@ -237,8 +288,12 @@ async function createOrder(req, res, next) {
           deliveryFee,
           total,
           paymentMethod: data.paymentMethod,
-          paymentStatus: 'pending',
-          paymentDetails,
+          paymentStatus: isNvxPay ? 'paid' : 'pending',
+          paymentRef: nvxTxHash || undefined,
+          paidAt: isNvxPay ? new Date() : undefined,
+          paymentDetails: isNvxPay
+            ? { ...(paymentDetails || {}), paidNvx: requiredNvx, txHash: nvxTxHash }
+            : paymentDetails,
           orderStatus: 'received',
           brandType,
           shippingMethod,
@@ -270,7 +325,7 @@ async function createOrder(req, res, next) {
 
     createThirdPartyOrdersForOrder(order.id).catch(() => {});
 
-    if (order.paymentMethod === 'cod') {
+    if (order.paymentMethod === 'cod' || order.paymentMethod === 'nvx') {
       tryAutoAssign(order.id).catch(() => {});
       recordCommissionSplit(order.id).catch(() => {});
     }
@@ -285,7 +340,11 @@ async function getOrderByNumber(req, res, next) {
     const order = await prisma.order.findUnique({
       where: { orderNumber: req.params.orderNumber },
       include: {
-        items: true,
+        items: {
+          include: {
+            product: { select: { id: true, name: true, slug: true, price: true, stock: true, imageUrl: true, brandType: true } },
+          },
+        },
         rider: {
           select: {
             id: true,
@@ -337,7 +396,13 @@ async function myOrders(req, res, next) {
   try {
     const orders = await prisma.order.findMany({
       where: { userId: req.user.id },
-      include: { items: true },
+      include: {
+        items: {
+          include: {
+            product: { select: { id: true, name: true, slug: true, price: true, stock: true, imageUrl: true, brandType: true } },
+          },
+        },
+      },
       orderBy: { createdAt: 'desc' },
     });
     res.json({ orders });

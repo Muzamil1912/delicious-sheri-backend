@@ -51,6 +51,9 @@ async function initiatePayment(req, res, next) {
       case 'cod':
         return res.json({ type: 'cod', message: 'Cash on delivery — no online payment needed.' });
 
+      case 'nvx':
+        return res.json({ type: 'nvx_paid', message: 'Paid cleanly with NexVora (NVX) coins.' });
+
       default: {
         const config = await prisma.paymentMethodConfig.findUnique({ where: { method: order.paymentMethod } });
         if (config && config.isEnabled && config.isCustom) {

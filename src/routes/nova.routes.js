@@ -32,6 +32,9 @@ router.put('/wallet/attach', requireNovaUser, ctrl.attachExternalWallet);
 
 router.get('/users/shop/products', requireNovaUser, ctrl.getActiveProducts);
 router.post('/users/shop/buy/:id', requireNovaUser, ctrl.buyProduct);
+router.get('/users/shop/store-catalog', ctrl.getStoreCatalog);
+router.get('/orders', requireNovaUser, ctrl.getMyStoreOrders);
+router.post('/orders/buy', requireNovaUser, ctrl.createStoreOrderFromNova);
 
 router.get('/surveys', requireNovaUser, ctrl.listSurveys);
 router.post('/surveys/complete/:id', requireNovaUser, ctrl.completeSurvey);

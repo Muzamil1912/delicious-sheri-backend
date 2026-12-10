@@ -131,15 +131,25 @@ function formatPublicConfig(config) {
   const singleAdTierMultiplier = Number(config.singleAdTierMultiplier) || 1.5;
   const dualAdTierMultiplier = Number(config.dualAdTierMultiplier) || 3.0;
   const adBoostMultiplier = Number(config.adBoostMultiplier) || dualAdTierMultiplier;
+  const maxMiningMultiplier = Number(config.maxMiningMultiplier) > 0 ? Number(config.maxMiningMultiplier) : 3.0;
+  const maxMiningRatePerMin = config.maxMiningRatePerMin !== undefined && config.maxMiningRatePerMin !== null
+    ? Number(config.maxMiningRatePerMin)
+    : 0.015;
+  const adShareSpeedWeight = Math.min(100, Math.max(0, Number(config.adShareSpeedWeight ?? 0)));
   const onboardingVersion = Number(config.onboardingVersion) || 1;
   const adCostPerMinuteUsd = Number(config.adCostPerMinuteUsd) || 0.015;
   const adUserSharePercent = Number(config.adUserSharePercent) ?? 60;
   const coinValueUsd = Number(config.coinValueUsd) || 0.10;
   const coinValuePkr = Number(config.coinValuePkr) || 28.0;
+  const hubBrand = String(config.hubBrand || 'NexVora').trim() || 'NexVora';
 
   return {
     ...config,
     _id: config.id,
+    hubBrand,
+    maxMiningMultiplier,
+    maxMiningRatePerMin,
+    adShareSpeedWeight,
     // Legacy Nexvora frontend compatibility fields
     miningRate,
     coinValue: coinValueUsd,
@@ -183,6 +193,7 @@ function computeAdTier(account, config) {
   const notifOn = Boolean(account?.adNotificationEnabled);
   const overlayOn = Boolean(account?.adOverlayEnabled);
   const enabledCount = (notifOn ? 1 : 0) + (overlayOn ? 1 : 0);
+  const maxMult = Math.max(1, Number(config?.maxMiningMultiplier) || 3.0);
   if (enabledCount === 0) {
     return { tier: 'none', enabledCount: 0, multiplier: 0, adRevFactor: 0, canMine: false };
   }
@@ -190,7 +201,7 @@ function computeAdTier(account, config) {
     return {
       tier: 'single',
       enabledCount: 1,
-      multiplier: Number(config?.singleAdTierMultiplier) || 1.5,
+      multiplier: Math.min(maxMult, Math.max(1, Number(config?.singleAdTierMultiplier) || 1.5)),
       adRevFactor: 0.6,
       canMine: true,
     };
@@ -198,7 +209,7 @@ function computeAdTier(account, config) {
   return {
     tier: 'dual',
     enabledCount: 2,
-    multiplier: Number(config?.dualAdTierMultiplier) || 3.0,
+    multiplier: Math.min(maxMult, Math.max(1, Number(config?.dualAdTierMultiplier) || 3.0)),
     adRevFactor: 1.0,
     canMine: true,
   };
@@ -243,29 +254,52 @@ async function settleSessionEarnings(accountId, explicitConfig = null) {
   const hashrate = Number(account.hashrate) || 1.0;
   const ratePerMin = Number(config.miningRatePerMin) || 0.002;
   const coinValueUsd = Math.max(0.0001, Number(config.coinValueUsd) || 0.10);
+  const maxMult = Math.max(1, Number(config.maxMiningMultiplier) || 3.0);
+  const maxRatePerMin = config.maxMiningRatePerMin !== undefined && config.maxMiningRatePerMin !== null
+    ? Number(config.maxMiningRatePerMin)
+    : 0.015;
+  const shareSpeedWeight = Math.min(100, Math.max(0, Number(config.adShareSpeedWeight ?? 0))) / 100;
 
-  const baseNvx = ratePerMin * elapsedMin * hashrate * boostMult;
-  let adBonusNvx = 0;
+  const tierInfo = computeAdTier(account, config);
+  const effectiveTier = tierInfo.canMine
+    ? tierInfo
+    : session.adSupported
+      ? { tier: 'single', multiplier: Number(config.singleAdTierMultiplier) || 1.5, adRevFactor: 0.6, canMine: true }
+      : tierInfo;
+
+  const adMult = session.adSupported && config.adMiningEnabled !== false && effectiveTier.canMine
+    ? Math.max(1, effectiveTier.multiplier)
+    : 1;
+  const combinedMultiplier = Math.min(maxMult, Math.max(1, boostMult) * adMult);
+
+  let baseNvx = ratePerMin * elapsedMin * hashrate * Math.min(maxMult, Math.max(1, boostMult));
+  let adBonusNvx = Math.max(0, ratePerMin * elapsedMin * hashrate * combinedMultiplier - baseNvx);
   let userAdShareNvx = 0;
   let adRevUsd = 0;
   let platformAdShareUsd = 0;
   let newImpressions = 0;
 
-  const tierInfo = computeAdTier(account, config);
-  const effectiveTier = tierInfo.canMine ? tierInfo : (session.adSupported ? { tier: 'single', multiplier: Number(config.singleAdTierMultiplier) || 1.5, adRevFactor: 0.6, canMine: true } : tierInfo);
-
   if (session.adSupported && config.adMiningEnabled !== false && effectiveTier.canMine) {
-    const mult = Math.max(1, effectiveTier.multiplier);
-    adBonusNvx = baseNvx * (mult - 1);
     adRevUsd = elapsedMin * (Number(config.adCostPerMinuteUsd) || 0.015) * effectiveTier.adRevFactor;
     const sharePct = Math.min(100, Math.max(0, Number(config.adUserSharePercent) || 60));
     const userShareUsd = adRevUsd * (sharePct / 100);
     platformAdShareUsd = Math.max(0, adRevUsd - userShareUsd);
-    userAdShareNvx = userShareUsd / coinValueUsd;
+    // Controlled ad speed contribution (default 0% in speed so ad share never spikes rate unexpectedly)
+    userAdShareNvx = (userShareUsd / coinValueUsd) * shareSpeedWeight;
     newImpressions = Math.max(1, Math.floor(elapsedSeconds / 30));
   }
 
-  const totalEarnedNvx = Math.max(0, baseNvx + adBonusNvx + userAdShareNvx);
+  let totalEarnedNvx = Math.max(0, baseNvx + adBonusNvx + userAdShareNvx);
+  if (maxRatePerMin > 0) {
+    const capNvxForWindow = maxRatePerMin * elapsedMin;
+    if (totalEarnedNvx > capNvxForWindow) {
+      const ratio = capNvxForWindow / totalEarnedNvx;
+      baseNvx *= ratio;
+      adBonusNvx *= ratio;
+      userAdShareNvx *= ratio;
+      totalEarnedNvx = capNvxForWindow;
+    }
+  }
   const totalUsdValue = totalEarnedNvx * coinValueUsd;
 
   const [updatedAccount, updatedSession] = await Promise.all([
@@ -1314,12 +1348,16 @@ async function adminUpdateConfig(req, res, next) {
 
     if (b.coinValueUsd !== undefined) data.coinValueUsd = Math.max(0.0001, Number(b.coinValueUsd));
     if (b.coinValue !== undefined && b.coinValueUsd === undefined) data.coinValueUsd = Math.max(0.0001, Number(b.coinValue));
+    if (b.hubBrand !== undefined) data.hubBrand = String(b.hubBrand || 'NexVora').trim().slice(0, 48) || 'NexVora';
     if (b.coinValuePkr !== undefined) data.coinValuePkr = Math.max(0.01, Number(b.coinValuePkr));
     if (b.miningRatePerMin !== undefined) data.miningRatePerMin = Math.max(0, Number(b.miningRatePerMin));
     if (b.miningRate !== undefined && b.miningRatePerMin === undefined) data.miningRatePerMin = Math.max(0, Number(b.miningRate));
     if (b.adBoostMultiplier !== undefined) data.adBoostMultiplier = Math.max(1, Number(b.adBoostMultiplier));
     if (b.singleAdTierMultiplier !== undefined) data.singleAdTierMultiplier = Math.max(1, Number(b.singleAdTierMultiplier));
     if (b.dualAdTierMultiplier !== undefined) data.dualAdTierMultiplier = Math.max(1, Number(b.dualAdTierMultiplier));
+    if (b.maxMiningMultiplier !== undefined) data.maxMiningMultiplier = Math.max(1, Number(b.maxMiningMultiplier));
+    if (b.maxMiningRatePerMin !== undefined) data.maxMiningRatePerMin = Math.max(0, Number(b.maxMiningRatePerMin));
+    if (b.adShareSpeedWeight !== undefined) data.adShareSpeedWeight = Math.min(100, Math.max(0, Number(b.adShareSpeedWeight)));
     if (b.bumpOnboardingVersion === true) {
       data.onboardingVersion = (Number(config.onboardingVersion) || 1) + 1;
     } else if (b.onboardingVersion !== undefined) {
@@ -1951,6 +1989,70 @@ async function adminDeleteNotification(req, res, next) {
   }
 }
 
+async function getStoreCatalog(req, res, next) {
+  try {
+    const config = await getOrCreateNovaConfig();
+    const coinValuePkr = Math.max(0.01, Number(config.coinValuePkr) || 28);
+    const coinValueUsd = Math.max(0.0001, Number(config.coinValueUsd) || 0.1);
+    const products = await prisma.product.findMany({
+      include: { category: { select: { name: true, slug: true } } },
+      orderBy: { createdAt: 'desc' },
+      take: 80,
+    });
+    const enriched = products.map((p) => ({
+      ...withLegacyId(p),
+      nvxPrice: Number((Number(p.price || 0) / coinValuePkr).toFixed(4)),
+    }));
+    res.json({ products: enriched, coinValuePkr, coinValueUsd });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getMyStoreOrders(req, res, next) {
+  try {
+    const acc = req.novaAccount;
+    const orFilters = [{ guestEmail: acc.email }];
+    if (acc.dsUserId) orFilters.push({ userId: acc.dsUserId });
+    const dsUser = await prisma.user.findUnique({ where: { email: acc.email } }).catch(() => null);
+    if (dsUser?.id && dsUser.id !== acc.dsUserId) orFilters.push({ userId: dsUser.id });
+
+    const orders = await prisma.order.findMany({
+      where: { OR: orFilters },
+      include: {
+        items: {
+          include: {
+            product: { select: { id: true, name: true, slug: true, price: true, stock: true, imageUrl: true, brandType: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    res.json({ orders });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function createStoreOrderFromNova(req, res, next) {
+  try {
+    const acc = req.novaAccount;
+    const dsUser = acc.dsUserId
+      ? { id: acc.dsUserId, email: acc.email }
+      : await prisma.user.findUnique({ where: { email: acc.email } }).catch(() => null);
+    req.user = { id: dsUser?.id || undefined, email: acc.email, name: acc.name };
+    req.body = {
+      ...req.body,
+      guestName: req.body?.guestName || acc.name,
+      guestEmail: req.body?.guestEmail || acc.email,
+    };
+    const { createOrder } = require('./order.controller');
+    return createOrder(req, res, next);
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getPublicConfig,
   getProfile,
@@ -1969,6 +2071,9 @@ module.exports = {
   depositFunds,
   getActiveProducts,
   buyProduct,
+  getStoreCatalog,
+  getMyStoreOrders,
+  createStoreOrderFromNova,
   getPageAds,
   trackAdEvent,
   listSurveys,
