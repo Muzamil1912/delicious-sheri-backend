@@ -2,7 +2,7 @@ const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const { z } = require('zod');
 const prisma = require('../utils/db');
-const { emitToRider } = require('../realtime');
+const { emitToRider, emitToAdmin, emitToOrderWatchers } = require('../realtime');
 const { generateDeliveryCode } = require('../utils/codes');
 const { sendSMS } = require('../services/sms/smsService');
 
@@ -73,11 +73,47 @@ async function assignRider(req, res, next) {
   try {
     const orderId = req.params.orderId;
     const { riderId } = assignSchema.parse(req.body);
+    const [existing, rider] = await Promise.all([
+      prisma.order.findUnique({ where: { id: orderId } }),
+      prisma.rider.findUnique({ where: { id: riderId }, select: { id: true, fullName: true, phone: true, bikeNumber: true } }),
+    ]);
+    if (!existing) return res.status(404).json({ error: 'Order not found.' });
+    if (!rider) return res.status(404).json({ error: 'Rider not found.' });
+
+    const history = Array.isArray(existing.trackingHistory) ? [...existing.trackingHistory] : [];
+    history.push({
+      id: `${Date.now()}-assigned`,
+      stage: 'rider_assigned',
+      label: 'Rider Assigned',
+      note: `${rider.fullName} assigned for pickup & delivery.`,
+      location: existing.currentLocationLabel || existing.city,
+      lat: existing.currentLat ?? null,
+      lng: existing.currentLng ?? null,
+      timestamp: new Date().toISOString(),
+      actor: 'admin',
+    });
+
     const order = await prisma.order.update({
       where: { id: orderId },
-      data: { riderId, orderStatus: 'out_for_delivery' },
+      data: {
+        riderId,
+        orderStatus: 'out_for_delivery',
+        etaText: existing.etaText || '25-40 mins',
+        trackingHistory: history,
+      },
+      include: {
+        rider: { select: { id: true, fullName: true, phone: true, bikeNumber: true, lastLat: true, lastLng: true } },
+      },
     });
     emitToRider(riderId, 'order:assigned', { orderId: order.id, orderNumber: order.orderNumber });
+    emitToAdmin('order:status-changed', { orderId: order.id, orderNumber: order.orderNumber, orderStatus: order.orderStatus, riderId });
+    emitToOrderWatchers(order.orderNumber, 'order:status-changed', {
+      orderStatus: order.orderStatus,
+      riderId: order.riderId,
+      rider: order.rider,
+      etaText: order.etaText,
+      trackingHistory: history,
+    });
     const { creditRiderShare } = require('../services/commissionSplit');
     creditRiderShare(order.id, riderId).catch(() => {});
     res.json({ order });

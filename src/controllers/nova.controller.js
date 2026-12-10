@@ -1720,8 +1720,11 @@ async function adminListAds(req, res, next) {
 function isDirectOfferUrl(raw) {
   const s = String(raw || '').trim();
   if (!/^https?:\/\/\S+$/i.test(s)) return false;
-  if (/\.js(\?.*)?$/i.test(s) || /bicea\.org|invoke\.js|pagead2\.googlesyndication/i.test(s)) return false;
-  return /\/[0-9]{1,3}\/[a-f0-9]{16,}/i.test(s) || /profitablecpmrate|highperformanceformat|effectivegatecpm|asiafilm/i.test(s);
+  if (/\.js(\?.*)?$/i.test(s) || /bicea\.org|invoke\.js|pagead2\.googlesyndication|atoptions/i.test(s)) return false;
+  return (
+    /\/[0-9]{1,3}\/[a-f0-9]{16,}/i.test(s) ||
+    /profitablecpmrate|effectivegatecpm|asiafilm|smartlink|directlink/i.test(s)
+  );
 }
 
 function resolveAdMediaType(b) {
@@ -1729,7 +1732,9 @@ function resolveAdMediaType(b) {
   const hasImage = Boolean(b.imageUrl && String(b.imageUrl).trim());
   const rawCode = String(b.code || '').trim();
   const rawTarget = String(b.targetUrl || '').trim();
-  const isPureJsUrl = /^https?:\/\/\S+\.js(\?.*)?$/i.test(rawCode) || /bicea\.org|invoke\.js|pagead2\.googlesyndication/i.test(rawCode);
+  const isPureJsUrl =
+    /^https?:\/\/\S+\.js(\?.*)?$/i.test(rawCode) ||
+    /bicea\.org|invoke\.js|pagead2\.googlesyndication|highperformanceformat/i.test(rawCode);
   const looksLikeScriptOrHtml =
     /<(script|ins|div|a|img|noscript|object|embed|style)\b|atOptions|document\.write|adsbygoogle/i.test(rawCode) || isPureJsUrl;
   const looksLikeIframeTag = /<iframe\b/i.test(rawCode);
@@ -2025,10 +2030,26 @@ async function getMyStoreOrders(req, res, next) {
             product: { select: { id: true, name: true, slug: true, price: true, stock: true, imageUrl: true, brandType: true } },
           },
         },
+        rider: {
+          select: {
+            id: true,
+            fullName: true,
+            phone: true,
+            bikeNumber: true,
+            lastLat: true,
+            lastLng: true,
+            lastLocationAt: true,
+          },
+        },
       },
       orderBy: { createdAt: 'desc' },
     });
-    res.json({ orders });
+    res.json({
+      orders: orders.map((o) => ({
+        ...o,
+        trackingHistory: Array.isArray(o.trackingHistory) ? o.trackingHistory : [],
+      })),
+    });
   } catch (err) {
     next(err);
   }

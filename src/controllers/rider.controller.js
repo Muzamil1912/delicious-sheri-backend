@@ -302,8 +302,31 @@ async function setOnlineStatus(req, res, next) {
 async function acceptOrder(req, res, next) {
   try {
     const orderId = asId(req.params.orderId);
-    const order = await prisma.order.findUnique({ where: { id: orderId } });
-    if (!order || order.riderId !== req.rider.id) return res.status(404).json({ error: 'Order not found for this rider.' });
+    const existing = await prisma.order.findUnique({ where: { id: orderId } });
+    if (!existing || existing.riderId !== req.rider.id) return res.status(404).json({ error: 'Order not found for this rider.' });
+    const history = Array.isArray(existing.trackingHistory) ? [...existing.trackingHistory] : [];
+    if (!history.some((h) => h.stage === 'picked_up')) {
+      history.push({
+        id: `${Date.now()}-picked`,
+        stage: 'picked_up',
+        label: 'Picked Up & On the Way',
+        note: 'Rider has picked up your order and is on the way.',
+        location: existing.currentLocationLabel || existing.city,
+        lat: existing.currentLat ?? null,
+        lng: existing.currentLng ?? null,
+        timestamp: new Date().toISOString(),
+        actor: 'rider',
+      });
+    }
+    const order = await prisma.order.update({
+      where: { id: orderId },
+      data: { orderStatus: 'out_for_delivery', trackingHistory: history },
+    });
+    emitToAdmin('order:status-changed', { orderId: order.id, orderNumber: order.orderNumber, event: 'rider-picked-up' });
+    emitToOrderWatchers(order.orderNumber, 'order:status-changed', {
+      orderStatus: order.orderStatus,
+      trackingHistory: history,
+    });
     res.json({ order });
   } catch (err) {
     next(err);
@@ -406,13 +429,37 @@ async function confirmDelivered(req, res, next) {
       return res.status(400).json({ error: 'Enter the customer\'s 4-digit delivery code before confirming delivery.' });
     }
 
+    const history = Array.isArray(order.trackingHistory) ? [...order.trackingHistory] : [];
+    history.push({
+      id: `${Date.now()}-delivered`,
+      stage: 'delivered',
+      label: 'Delivered',
+      note: 'Order delivered and verified at doorstep.',
+      location: `${order.shippingAddress}, ${order.city}`,
+      lat: order.destLat ?? order.currentLat ?? null,
+      lng: order.destLng ?? order.currentLng ?? null,
+      timestamp: new Date().toISOString(),
+      actor: 'rider',
+    });
+
     const updated = await prisma.order.update({
       where: { id: orderId },
-      data: { orderStatus: 'delivered', deliveryConfirmedAt: new Date(), returnLocked: true },
+      data: {
+        orderStatus: 'delivered',
+        deliveryConfirmedAt: new Date(),
+        returnLocked: true,
+        etaText: 'Delivered',
+        trackingHistory: history,
+      },
     });
 
     emitToAdmin('order:status-changed', { orderId: updated.id, orderNumber: updated.orderNumber, event: 'delivered' });
-    emitToOrderWatchers(updated.orderNumber, 'order:status-changed', { orderStatus: 'delivered', returnLocked: true });
+    emitToOrderWatchers(updated.orderNumber, 'order:status-changed', {
+      orderStatus: 'delivered',
+      returnLocked: true,
+      etaText: 'Delivered',
+      trackingHistory: history,
+    });
     res.json({ order: updated });
   } catch (err) {
     next(err);

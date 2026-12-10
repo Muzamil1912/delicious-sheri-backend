@@ -10,25 +10,39 @@ const { createThirdPartyOrdersForOrder } = require('./thirdPartyOrder.controller
 const { recordCommissionSplit } = require('../services/commissionSplit');
 const { emitToAdmin, emitToOrderWatchers } = require('../realtime');
 
+function isValidObjectId(val) {
+  return typeof val === 'string' && /^[0-9a-fA-F]{24}$/.test(val.trim());
+}
+
+const optStr = z.preprocess((v) => {
+  if (v === null || v === undefined) return undefined;
+  const s = String(v).trim();
+  return s === '' ? undefined : s;
+}, z.string().optional());
+
 const itemSchema = z.object({
-  productId: z.string().min(1),
-  quantity: z.number().int().positive(),
+  productId: z.string().min(1, 'Invalid product selected.'),
+  quantity: z.coerce.number().int().positive('Quantity must be at least 1.'),
 });
 
 const createOrderSchema = z.object({
-  items: z.array(itemSchema).min(1),
-  shippingAddress: z.string().min(5),
-  city: z.string().min(2),
-  area: z.string().optional(),
-  street: z.string().optional(),
+  items: z.array(itemSchema).min(1, 'Your cart is empty — add a product first.'),
+  shippingAddress: z.string().trim().min(3, 'Enter a valid delivery address.'),
+  city: z.string().trim().min(2, 'Enter a valid city name.'),
+  area: optStr,
+  street: optStr,
   isRural: z.boolean().optional(),
   paymentMethod: z.string().trim().min(2).max(60),
   paymentDetails: z.record(z.any()).optional(),
-  courierId: z.string().optional(),
-  shippingSpeed: z.enum(['express', 'economy']).optional(),
-  guestName: z.string().optional(),
-  guestEmail: z.string().email().optional(),
-  guestPhone: z.string().optional(),
+  courierId: optStr,
+  shippingSpeed: z.preprocess((v) => (v === '' || v === null ? undefined : v), z.enum(['express', 'economy']).optional()),
+  guestName: optStr,
+  guestEmail: z.preprocess((v) => {
+    if (v === null || v === undefined) return undefined;
+    const s = String(v).trim();
+    return s === '' ? undefined : s;
+  }, z.string().email('Enter a valid email address.').optional()),
+  guestPhone: optStr,
 });
 
 const STORE_CITY = process.env.STORE_CITY || 'Karachi';
@@ -129,14 +143,17 @@ async function createOrder(req, res, next) {
       return res.status(400).json({ error: 'Guest checkout requires at least an email.' });
     }
 
-    const productIds = data.items.map((i) => i.productId);
+    const productIds = data.items.map((i) => String(i.productId).trim());
+    if (!productIds.every(isValidObjectId)) {
+      return res.status(400).json({ error: 'One or more selected products have an invalid ID. Please refresh your cart.' });
+    }
     const products = await prisma.product.findMany({
       where: { id: { in: productIds } },
       include: { vendor: true },
     });
 
-    if (products.length !== productIds.length) {
-      return res.status(400).json({ error: 'One or more products no longer exist.' });
+    if (products.length !== new Set(productIds).size) {
+      return res.status(400).json({ error: 'One or more products are no longer available.' });
     }
 
     let subtotal = 0;
@@ -171,6 +188,9 @@ async function createOrder(req, res, next) {
     let courierFields = {};
 
     if (data.courierId) {
+      if (!isValidObjectId(data.courierId)) {
+        return res.status(400).json({ error: 'Invalid shipping courier selected.' });
+      }
       const courier = await prisma.courierCompany.findUnique({ where: { id: data.courierId } });
       if (!courier || !courier.isActive || !courier.isAuthorized) {
         return res.status(400).json({ error: 'That shipping option is not available.' });
@@ -272,42 +292,52 @@ async function createOrder(req, res, next) {
         });
       }
 
+      let safeUserId = isValidObjectId(req.user?.id) ? String(req.user.id).trim() : undefined;
+      if (!safeUserId && req.user?.email) {
+        const linkedUser = await tx.user.findUnique({
+          where: { email: String(req.user.email).trim().toLowerCase() },
+          select: { id: true },
+        });
+        if (linkedUser?.id && isValidObjectId(linkedUser.id)) safeUserId = linkedUser.id;
+      }
+
+      const orderData = {
+        orderNumber: generateOrderNumber(),
+        ...(safeUserId ? { userId: safeUserId } : {}),
+        guestName: data.guestName || req.user?.name || undefined,
+        guestEmail: data.guestEmail || req.user?.email || undefined,
+        guestPhone: data.guestPhone || undefined,
+        shippingAddress: data.shippingAddress,
+        city: data.city,
+        area: data.area,
+        street: data.street,
+        isRural: data.isRural || false,
+        subtotal,
+        deliveryFee,
+        total,
+        paymentMethod: data.paymentMethod,
+        paymentStatus: isNvxPay ? 'paid' : 'pending',
+        ...(nvxTxHash ? { paymentRef: nvxTxHash } : {}),
+        paymentDetails: isNvxPay
+          ? { ...(paymentDetails || {}), paidNvx: requiredNvx, txHash: nvxTxHash }
+          : paymentDetails,
+        orderStatus: 'received',
+        brandType,
+        shippingMethod,
+        ...courierFields,
+        deliveryCode: generateDeliveryCode(),
+        trackingHistory: initialHistory,
+        currentLocationLabel: `${STORE_CITY} Central Hub`,
+        currentLat: originCoords.lat,
+        currentLng: originCoords.lng,
+        destLat: destCoords.lat,
+        destLng: destCoords.lng,
+        etaText: isCrossCity ? '2-4 days' : '30-45 mins',
+        items: { create: orderItemsData },
+      };
+
       const created = await tx.order.create({
-        data: {
-          orderNumber: generateOrderNumber(),
-          userId: req.user?.id,
-          guestName: data.guestName,
-          guestEmail: data.guestEmail,
-          guestPhone: data.guestPhone,
-          shippingAddress: data.shippingAddress,
-          city: data.city,
-          area: data.area,
-          street: data.street,
-          isRural: data.isRural || false,
-          subtotal,
-          deliveryFee,
-          total,
-          paymentMethod: data.paymentMethod,
-          paymentStatus: isNvxPay ? 'paid' : 'pending',
-          paymentRef: nvxTxHash || undefined,
-          paidAt: isNvxPay ? new Date() : undefined,
-          paymentDetails: isNvxPay
-            ? { ...(paymentDetails || {}), paidNvx: requiredNvx, txHash: nvxTxHash }
-            : paymentDetails,
-          orderStatus: 'received',
-          brandType,
-          shippingMethod,
-          ...courierFields,
-          deliveryCode: generateDeliveryCode(),
-          trackingHistory: initialHistory,
-          currentLocationLabel: `${STORE_CITY} Central Hub`,
-          currentLat: originCoords.lat,
-          currentLng: originCoords.lng,
-          destLat: destCoords.lat,
-          destLng: destCoords.lng,
-          etaText: isCrossCity ? '2-4 days' : '30-45 mins',
-          items: { create: orderItemsData },
-        },
+        data: orderData,
         include: { items: true },
       });
 
@@ -402,10 +432,26 @@ async function myOrders(req, res, next) {
             product: { select: { id: true, name: true, slug: true, price: true, stock: true, imageUrl: true, brandType: true } },
           },
         },
+        rider: {
+          select: {
+            id: true,
+            fullName: true,
+            phone: true,
+            bikeNumber: true,
+            lastLat: true,
+            lastLng: true,
+            lastLocationAt: true,
+          },
+        },
       },
       orderBy: { createdAt: 'desc' },
     });
-    res.json({ orders });
+    res.json({
+      orders: orders.map((o) => ({
+        ...o,
+        trackingHistory: normalizeHistory(o.trackingHistory),
+      })),
+    });
   } catch (err) {
     next(err);
   }
