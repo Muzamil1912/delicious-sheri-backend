@@ -27,7 +27,7 @@ async function tryAutoAssign(orderId) {
     data: { riderId: freeRider.id, orderStatus: 'out_for_delivery' },
   });
   emitToRider(freeRider.id, 'order:assigned', { orderId: order.id, orderNumber: order.orderNumber, autoAssigned: true });
-  const { creditRiderShare } = require('./commissionSplit');
+  const { creditRiderShare } = require('../services/commissionSplit');
   creditRiderShare(order.id, freeRider.id).catch(() => {});
   return freeRider;
 }

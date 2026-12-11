@@ -7,6 +7,7 @@ const { emitToAdmin, emitToOrderWatchers } = require('../realtime');
 const { generateOTP, generateDeliveryCode } = require('../utils/codes');
 const { sendSMS } = require('../services/sms/smsService');
 const { creditWallet, debitWallet } = require('../utils/wallet');
+const { settleOrderDeliveryAndVendorCryptoPayouts } = require('../services/cryptoSettlement');
 
 // ---------- Onboarding (via admin-generated invite link only) ----------
 const registerSchema = z.object({
@@ -460,7 +461,9 @@ async function confirmDelivered(req, res, next) {
       etaText: 'Delivered',
       trackingHistory: history,
     });
-    res.json({ order: updated });
+    const settlement = await settleOrderDeliveryAndVendorCryptoPayouts(updated.id, 'rider');
+
+    res.json({ order: updated, transactionReceipts: settlement?.receipts || [] });
   } catch (err) {
     next(err);
   }

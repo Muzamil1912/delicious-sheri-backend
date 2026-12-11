@@ -12,6 +12,8 @@ router.post('/transfer', ctrl.adminTransfer);
 
 router.get('/config', ctrl.adminGetConfig);
 router.put('/config', ctrl.adminUpdateConfig);
+router.get('/coin-metadata', ctrl.getCoinMetadata);
+router.put('/coin-metadata', ctrl.adminUpdateCoinMetadata);
 router.post('/ad-revenue/manage', ctrl.adminManageAdRevenue);
 
 router.get('/sessions', ctrl.adminGetSessions);

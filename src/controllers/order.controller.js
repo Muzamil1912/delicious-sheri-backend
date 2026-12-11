@@ -9,6 +9,13 @@ const { tryAutoAssign } = require('../utils/autoAssign');
 const { createThirdPartyOrdersForOrder } = require('./thirdPartyOrder.controller');
 const { recordCommissionSplit } = require('../services/commissionSplit');
 const { emitToAdmin, emitToOrderWatchers } = require('../realtime');
+const { recordAndBroadcastTransaction } = require('../services/transactionBus');
+const {
+  ensureMerchantVaultAccount,
+  routeCustomerCoinPaymentToMerchant,
+  settleOrderDeliveryAndVendorCryptoPayouts,
+} = require('../services/cryptoSettlement');
+const { automateNewOrder } = require('../services/agentAutomation');
 
 function isValidObjectId(val) {
   return typeof val === 'string' && /^[0-9a-fA-F]{24}$/.test(val.trim());
@@ -126,17 +133,19 @@ async function createOrder(req, res, next) {
   try {
     const data = createOrderSchema.parse(req.body);
     data.paymentMethod = data.paymentMethod.toLowerCase();
-    const isNvxPay = data.paymentMethod === 'nvx' || data.paymentMethod === 'nova_coin';
-    if (isNvxPay) data.paymentMethod = 'nvx';
+    const isMetaMaskPay = data.paymentMethod === 'metamask';
+    const isNexoraPay = data.paymentMethod === 'nvx' || data.paymentMethod === 'nova_coin' || data.paymentMethod === 'nexora';
+    const isCoinPay = isMetaMaskPay || isNexoraPay;
+    if (isNexoraPay) data.paymentMethod = 'nvx';
 
-    if (data.paymentMethod !== 'cod' && !isNvxPay) {
+    if (data.paymentMethod !== 'cod' && !isCoinPay) {
       const config = await prisma.paymentMethodConfig.findUnique({ where: { method: data.paymentMethod } });
       if (!config || !config.isEnabled) {
         return res.status(400).json({ error: 'Selected payment method is not enabled.' });
       }
     }
-    if (isNvxPay && !req.user?.email) {
-      return res.status(401).json({ error: 'Sign in first to pay with NexVora (NVX) coins, or select Cash on Delivery / PKR payment.' });
+    if (isNexoraPay && !req.user?.email) {
+      return res.status(401).json({ error: 'Sign in first to pay with Nexora / NexVora (NVX) wallet, or select MetaMask / PKR payment.' });
     }
     const paymentDetails = sanitizePaymentDetails(data.paymentMethod, data.paymentDetails);
     if (!req.user && !data.guestEmail) {
@@ -247,62 +256,57 @@ async function createOrder(req, res, next) {
       }),
     ];
 
+    const newOrderNumber = generateOrderNumber();
+    let coinRouteMeta = null;
+
+    // Preload read/setup queries BEFORE opening interactive transaction to keep MongoDB TX < 1s
+    let preloadedNovaCfg = null;
+    let preloadedNvxAcc = null;
+    let preloadedMerchantVault = null;
+    let preloadedRequiredNvx = 0;
+    if (isCoinPay) {
+      preloadedNovaCfg = await prisma.novaConfig.findUnique({ where: { key: 'main' } });
+      const coinValuePkr = Math.max(0.01, Number(preloadedNovaCfg?.coinValuePkr) || 28);
+      preloadedRequiredNvx = Number((total / coinValuePkr).toFixed(4));
+      const userEmail = (req.user?.email || data.guestEmail || '').trim().toLowerCase();
+      [preloadedNvxAcc, preloadedMerchantVault] = await Promise.all([
+        userEmail ? prisma.novaAccount.findUnique({ where: { email: userEmail } }) : Promise.resolve(null),
+        ensureMerchantVaultAccount(prisma, preloadedNovaCfg),
+      ]);
+    }
+
+    let safeUserId = isValidObjectId(req.user?.id) ? String(req.user.id).trim() : undefined;
+    if (!safeUserId && req.user?.email) {
+      const linkedUser = await prisma.user.findUnique({
+        where: { email: String(req.user.email).trim().toLowerCase() },
+        select: { id: true },
+      });
+      if (linkedUser?.id && isValidObjectId(linkedUser.id)) safeUserId = linkedUser.id;
+    }
+
     const order = await prisma.$transaction(async (tx) => {
       let nvxTxHash = null;
-      let requiredNvx = 0;
-      if (isNvxPay) {
-        const novaCfg = await tx.novaConfig.findUnique({ where: { key: 'main' } });
-        const coinValuePkr = Math.max(0.01, Number(novaCfg?.coinValuePkr) || 28);
-        const coinValueUsd = Math.max(0.0001, Number(novaCfg?.coinValueUsd) || 0.1);
-        requiredNvx = Number((total / coinValuePkr).toFixed(4));
-        const userEmail = String(req.user.email).trim().toLowerCase();
-        const nvxAcc = await tx.novaAccount.findUnique({ where: { email: userEmail } });
-        if (!nvxAcc) {
-          throw Object.assign(
-            new Error('No NexVora (NVX) account found for your email. Switch to PKR / Cash on Delivery or create a NexVora wallet first.'),
-            { status: 400 }
-          );
-        }
-        const debited = await tx.novaAccount.updateMany({
-          where: { id: nvxAcc.id, balance: { gte: requiredNvx } },
-          data: { balance: { decrement: requiredNvx } },
+      let requiredNvx = preloadedRequiredNvx;
+      if (isCoinPay) {
+        coinRouteMeta = await routeCustomerCoinPaymentToMerchant({
+          tx,
+          customerAccount: preloadedNvxAcc,
+          merchantVault: preloadedMerchantVault,
+          orderNumber: newOrderNumber,
+          totalPkr: total,
+          requiredNvx,
+          walletType: isMetaMaskPay ? 'metamask' : 'nexora',
+          externalWalletAddress: req.body?.paymentDetails?.walletAddress,
+          onChainTxHash: req.body?.paymentDetails?.txHash,
+          config: preloadedNovaCfg,
         });
-        if (!debited || debited.count === 0) {
-          throw Object.assign(
-            new Error(`Insufficient NVX balance (need ${requiredNvx.toFixed(4)} NVX, you have ${Number(nvxAcc.balance || 0).toFixed(4)} NVX). Choose Cash on Delivery / PKR payment instead.`),
-            { status: 400 }
-          );
-        }
-        nvxTxHash = `NVX-ORD-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
-        await tx.novaTransaction.create({
-          data: {
-            accountId: nvxAcc.id,
-            accountEmail: nvxAcc.email,
-            accountName: nvxAcc.name,
-            type: 'store_spend',
-            amount: requiredNvx,
-            currency: 'NVX',
-            usdValue: requiredNvx * coinValueUsd,
-            status: 'completed',
-            source: nvxAcc.walletAddress,
-            destination: 'Delicious Sheri Store Checkout',
-            txHash: nvxTxHash,
-            note: `Paid Rs ${total.toLocaleString()} (${requiredNvx} NVX) at checkout`,
-          },
-        });
-      }
-
-      let safeUserId = isValidObjectId(req.user?.id) ? String(req.user.id).trim() : undefined;
-      if (!safeUserId && req.user?.email) {
-        const linkedUser = await tx.user.findUnique({
-          where: { email: String(req.user.email).trim().toLowerCase() },
-          select: { id: true },
-        });
-        if (linkedUser?.id && isValidObjectId(linkedUser.id)) safeUserId = linkedUser.id;
+        coinRouteMeta.requiredNvx = requiredNvx;
+        coinRouteMeta.customerAccountId = preloadedNvxAcc?.id || null;
+        nvxTxHash = coinRouteMeta.txHash;
       }
 
       const orderData = {
-        orderNumber: generateOrderNumber(),
+        orderNumber: newOrderNumber,
         ...(safeUserId ? { userId: safeUserId } : {}),
         guestName: data.guestName || req.user?.name || undefined,
         guestEmail: data.guestEmail || req.user?.email || undefined,
@@ -316,10 +320,17 @@ async function createOrder(req, res, next) {
         deliveryFee,
         total,
         paymentMethod: data.paymentMethod,
-        paymentStatus: isNvxPay ? 'paid' : 'pending',
+        paymentStatus: isCoinPay ? 'paid' : 'pending',
         ...(nvxTxHash ? { paymentRef: nvxTxHash } : {}),
-        paymentDetails: isNvxPay
-          ? { ...(paymentDetails || {}), paidNvx: requiredNvx, txHash: nvxTxHash }
+        paymentDetails: isCoinPay
+          ? {
+              ...(paymentDetails || {}),
+              paidNvx: requiredNvx,
+              txHash: nvxTxHash,
+              walletType: coinRouteMeta?.walletType,
+              sourceWallet: coinRouteMeta?.sourceWallet,
+              destinationWallet: coinRouteMeta?.destinationWallet,
+            }
           : paymentDetails,
         orderStatus: 'received',
         brandType,
@@ -349,16 +360,58 @@ async function createOrder(req, res, next) {
       }
 
       return created;
-    });
+    }, { maxWait: 10000, timeout: 20000 });
 
-    res.status(201).json({ order });
+    const transactionReceipt = await recordAndBroadcastTransaction(
+      {
+        txRef: coinRouteMeta?.txHash || `ORD-${order.orderNumber}`,
+        category: isCoinPay ? 'merchant_route' : 'order_payment',
+        module: 'customer',
+        title: isCoinPay
+          ? `Order ${order.orderNumber} (${isMetaMaskPay ? 'MetaMask' : 'Nexora'} -> Merchant)`
+          : `Order ${order.orderNumber} Placed (${order.paymentMethod.toUpperCase()})`,
+        amount: isCoinPay ? coinRouteMeta.requiredNvx : Number(order.total || 0),
+        currency: isCoinPay ? 'NVX' : 'PKR',
+        secondaryAmount: isCoinPay ? Number(order.total || 0) : null,
+        secondaryCurrency: isCoinPay ? 'PKR' : null,
+        status: order.paymentStatus === 'paid' || order.paymentMethod === 'cod' ? 'completed' : 'pending',
+        paymentMethod: order.paymentMethod,
+        walletType: isCoinPay ? coinRouteMeta.walletType : 'fiat',
+        sourceWallet: isCoinPay ? coinRouteMeta.sourceWallet : (order.guestEmail || order.guestName || 'Customer'),
+        destinationWallet: isCoinPay ? coinRouteMeta.destinationWallet : 'Delicious Sheri Store',
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        userId: order.userId || undefined,
+        userEmail: order.guestEmail || req.user?.email || undefined,
+        novaAccountId: coinRouteMeta?.customerAccountId || undefined,
+        onChainTxHash: coinRouteMeta?.txHash || undefined,
+        note: isCoinPay
+          ? `Routed ${coinRouteMeta.requiredNvx} NVX (Rs ${Number(order.total).toLocaleString()}) to Merchant Wallet`
+          : `Order ${order.orderNumber} created cleanly (${order.paymentMethod.toUpperCase()})`,
+      },
+      {
+        admin: true,
+        orderNumber: order.orderNumber,
+        userIds: order.userId ? [order.userId] : [],
+        emails: [order.guestEmail, req.user?.email].filter(Boolean),
+        novaAccountIds: coinRouteMeta?.customerAccountId ? [coinRouteMeta.customerAccountId] : [],
+      }
+    );
 
-    createThirdPartyOrdersForOrder(order.id).catch(() => {});
-
-    if (order.paymentMethod === 'cod' || order.paymentMethod === 'nvx') {
-      tryAutoAssign(order.id).catch(() => {});
-      recordCommissionSplit(order.id).catch(() => {});
+    let finalOrder = order;
+    try {
+      const automated = await automateNewOrder(order.id);
+      if (automated) finalOrder = automated;
+    } catch (autoErr) {
+      console.error('[Order] AURA automation fallback:', autoErr.message);
+      createThirdPartyOrdersForOrder(order.id).catch(() => {});
+      if (order.paymentMethod === 'cod' || order.paymentMethod === 'nvx' || order.paymentMethod === 'metamask') {
+        tryAutoAssign(order.id).catch(() => {});
+        recordCommissionSplit(order.id).catch(() => {});
+      }
     }
+
+    res.status(201).json({ order: finalOrder, transactionReceipt });
   } catch (err) {
     if (err.name === 'ZodError') return res.status(400).json({ error: err.errors[0].message });
     next(err);
@@ -572,7 +625,9 @@ async function customerConfirmDelivery(req, res, next) {
       trackingHistory: updatedHistory,
     });
 
-    res.json({ order: updated });
+    const settlement = await settleOrderDeliveryAndVendorCryptoPayouts(updated.id, 'customer');
+
+    res.json({ order: updated, transactionReceipts: settlement?.receipts || [] });
   } catch (err) {
     next(err);
   }
@@ -634,6 +689,9 @@ async function updateOrderStatus(req, res, next) {
       courierStatus: order.courierStatus,
       trackingHistory: history,
     });
+    if (order.orderStatus === 'delivered') {
+      await settleOrderDeliveryAndVendorCryptoPayouts(order.id, 'admin');
+    }
     res.json({ order });
   } catch (err) {
     if (err.name === 'ZodError') return res.status(400).json({ error: err.errors[0].message });
@@ -742,6 +800,9 @@ async function addTrackingEvent(req, res, next) {
       });
     }
 
+    if (order.orderStatus === 'delivered') {
+      await settleOrderDeliveryAndVendorCryptoPayouts(order.id, 'admin');
+    }
     res.json({ order });
   } catch (err) {
     if (err.name === 'ZodError') return res.status(400).json({ error: err.errors[0].message });

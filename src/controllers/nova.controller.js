@@ -3,6 +3,9 @@ const prisma = require('../utils/db');
 const { asId } = require('../utils/ids');
 const { creditWallet } = require('../utils/wallet');
 const { emitToAdmin, emitToNovaAccount, emitAll } = require('../realtime');
+const { recordAndBroadcastTransaction } = require('../services/transactionBus');
+const { automateHardwareOrMiningPurchase } = require('../services/agentAutomation');
+const { buildCoinMetadataPayload } = require('../config/novaCoinDefaults');
 
 const DEFAULT_BOOST_PACKAGES = [
   { id: 'boost-1', name: 'Turbo x2', multiplier: 2, durationDays: 1, price: 5, currency: 'NVX' },
@@ -727,6 +730,7 @@ async function buyBoost(req, res, next) {
       data: { balance: { decrement: pkg.price }, activeBoosts: newBoosts },
     });
 
+    const boostTxHash = `BOOST-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
     await prisma.novaTransaction.create({
       data: {
         accountId: account.id,
@@ -738,13 +742,37 @@ async function buyBoost(req, res, next) {
         usdValue: pkg.price * (config.coinValueUsd || 0.1),
         status: 'completed',
         source: account.walletAddress,
-        destination: 'Platform Boost Store',
-        txHash: `BOOST-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+        destination: config.merchantNexoraWallet || 'Platform Boost Store',
+        txHash: boostTxHash,
         note: `Purchased ${pkg.name} (${pkg.multiplier}x)`,
       },
     });
 
-    res.json({ message: 'Boost activated', activeBoosts: newBoosts, balance: updated.balance });
+    const transactionReceipt = await recordAndBroadcastTransaction(
+      {
+        txRef: boostTxHash,
+        category: 'boost_purchase',
+        module: 'nexvora',
+        title: `Mining Boost Activated (${pkg.name})`,
+        amount: pkg.price,
+        currency: 'NVX',
+        secondaryAmount: Number((pkg.price * (config.coinValueUsd || 0.1)).toFixed(2)),
+        secondaryCurrency: 'USD',
+        status: 'completed',
+        paymentMethod: 'nexora',
+        walletType: 'nexora',
+        sourceWallet: account.walletAddress,
+        destinationWallet: config.merchantNexoraWallet || 'Platform Boost Store',
+        userEmail: account.email,
+        novaAccountId: account.id,
+        onChainTxHash: boostTxHash,
+        note: `Activated ${pkg.name} (${pkg.multiplier}x mining multiplier)`,
+      },
+      { admin: true, emails: [account.email], novaAccountIds: [account.id] }
+    );
+    automateHardwareOrMiningPurchase({ account, itemName: pkg.name, amountNvx: pkg.price, txRef: boostTxHash }).catch(() => {});
+
+    res.json({ message: 'Boost activated', activeBoosts: newBoosts, balance: updated.balance, transactionReceipt });
   } catch (err) {
     next(err);
   }
@@ -852,7 +880,30 @@ async function transferFunds(req, res, next) {
           note: `Converted ${amountNum} NVX → Rs ${pkrCredit} Delicious Sheri credit`,
         },
       });
-      return res.json({ message: `Converted ${amountNum} NVX to Rs ${pkrCredit} in your Delicious Sheri Wallet!`, pkrCredit, transaction: withLegacyId(tx) });
+      const transactionReceipt = await recordAndBroadcastTransaction(
+        {
+          txRef: tx.txHash,
+          category: 'wallet_credit',
+          module: 'nexvora',
+          title: 'Converted NVX to Store Wallet',
+          amount: amountNum,
+          currency: 'NVX',
+          secondaryAmount: pkrCredit,
+          secondaryCurrency: 'PKR',
+          status: 'completed',
+          paymentMethod: 'nexora',
+          walletType: 'nexora',
+          sourceWallet: account.walletAddress,
+          destinationWallet: `Delicious Sheri Wallet (Rs ${pkrCredit})`,
+          userId: dsUser.id,
+          userEmail: account.email,
+          novaAccountId: account.id,
+          onChainTxHash: tx.txHash,
+          note: tx.note,
+        },
+        { admin: true, userIds: [dsUser.id], emails: [account.email], novaAccountIds: [account.id] }
+      );
+      return res.json({ message: `Converted ${amountNum} NVX to Rs ${pkrCredit} in your Delicious Sheri Wallet!`, pkrCredit, transaction: withLegacyId(tx), transactionReceipt });
     } else if (type === 'p2p-transfer') {
       if (account.balance < amountNum) return res.status(400).json({ error: 'Insufficient NVX balance.' });
       const targetEmail = String(recipient || '').trim().toLowerCase();
@@ -900,6 +951,14 @@ async function transferFunds(req, res, next) {
       });
     }
 
+    let p2pTargetAccount = null;
+    if (type === 'p2p-transfer') {
+      const targetEmailCheck = String(recipient || '').trim().toLowerCase();
+      p2pTargetAccount = await prisma.novaAccount.findFirst({
+        where: { OR: [{ email: targetEmailCheck }, { walletAddress: String(recipient || '').trim() }] },
+      }).catch(() => null);
+    }
+
     const tx = await prisma.novaTransaction.create({
       data: {
         accountId: account.id,
@@ -911,14 +970,43 @@ async function transferFunds(req, res, next) {
         usdValue: amountNum * (config.coinValueUsd || 0.1),
         status: type === 'external-withdraw' ? 'pending' : 'completed',
         recipient: recipient || 'INTERNAL_BRIDGE',
-        source: sourceLabel || 'Mining Wallet',
-        destination: destLabel || 'Bridge Vault',
+        source: sourceLabel || account.walletAddress || 'Mining Wallet',
+        destination: destLabel || p2pTargetAccount?.walletAddress || recipient || 'Bridge Vault',
         txHash: `TX-${crypto.randomBytes(7).toString('hex').toUpperCase()}`,
         note: `${type} (${amountNum} NVX)`,
       },
     });
 
-    res.json({ message: 'Transfer processed successfully', transaction: withLegacyId(tx) });
+    const transactionReceipt = await recordAndBroadcastTransaction(
+      {
+        txRef: tx.txHash,
+        category: 'coin_transfer',
+        module: 'nexvora',
+        title: type === 'p2p-transfer' ? `Coin Transfer (${amountNum} NVX)` : `Wallet Transfer (${type})`,
+        amount: amountNum,
+        currency: 'NVX',
+        secondaryAmount: Number((amountNum * (config.coinValuePkr || 28)).toFixed(2)),
+        secondaryCurrency: 'PKR',
+        status: tx.status,
+        paymentMethod: 'nexora',
+        walletType: 'nexora',
+        sourceWallet: tx.source,
+        destinationWallet: tx.destination,
+        userEmail: account.email,
+        novaAccountId: account.id,
+        onChainTxHash: tx.txHash,
+        note: type === 'p2p-transfer'
+          ? `Transferred ${amountNum} NVX from ${account.walletAddress} to ${p2pTargetAccount?.walletAddress || recipient}`
+          : tx.note,
+      },
+      {
+        admin: true,
+        emails: [account.email, p2pTargetAccount?.email].filter(Boolean),
+        novaAccountIds: [account.id, p2pTargetAccount?.id].filter(Boolean),
+      }
+    );
+
+    res.json({ message: 'Transfer processed successfully', transaction: withLegacyId(tx), transactionReceipt });
   } catch (err) {
     next(err);
   }
@@ -982,6 +1070,7 @@ async function buyProduct(req, res, next) {
       },
     });
 
+    const rigTxHash = `RIG-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
     await prisma.novaTransaction.create({
       data: {
         accountId: account.id,
@@ -993,12 +1082,34 @@ async function buyProduct(req, res, next) {
         status: 'completed',
         source: account.walletAddress,
         destination: `Hardware: ${product.name}`,
-        txHash: `RIG-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+        txHash: rigTxHash,
         note: `Purchased ${product.name} (+${boost} TH/s)`,
       },
     });
 
-    res.json({ message: 'Hardware deployed!', balance: updated.balance, hashrate: updated.hashrate });
+    const transactionReceipt = await recordAndBroadcastTransaction(
+      {
+        txRef: rigTxHash,
+        category: 'hardware_purchase',
+        module: 'nexvora',
+        title: `Hardware Deployed (${product.name})`,
+        amount: product.price,
+        currency: 'NVX',
+        status: 'completed',
+        paymentMethod: 'nexora',
+        walletType: 'nexora',
+        sourceWallet: account.walletAddress,
+        destinationWallet: 'Platform Hardware Vault',
+        userEmail: account.email,
+        novaAccountId: account.id,
+        onChainTxHash: rigTxHash,
+        note: `Purchased ${product.name} (+${boost} TH/s)`,
+      },
+      { admin: true, emails: [account.email], novaAccountIds: [account.id] }
+    );
+    automateHardwareOrMiningPurchase({ account, itemName: product.name, amountNvx: product.price, txRef: rigTxHash }).catch(() => {});
+
+    res.json({ message: 'Hardware deployed!', balance: updated.balance, hashrate: updated.hashrate, transactionReceipt });
   } catch (err) {
     next(err);
   }
@@ -1058,6 +1169,7 @@ async function getPageAds(req, res, next) {
 
     const ads = await prisma.novaAd.findMany({ where: { isActive: true }, orderBy: { createdAt: 'desc' } });
     const filtered = ads.filter((ad) => {
+      if (ad.approvalStatus === 'pending' || ad.approvalStatus === 'rejected') return false;
       const net = String(ad.network || '').trim().toLowerCase();
       if (net && net !== 'all' && disabledNetNames.has(net)) return false;
       if (!page) return true;
@@ -1250,6 +1362,7 @@ async function adminUpdateUserBalance(req, res, next) {
     });
 
     const config = await getOrCreateNovaConfig();
+    const admTxHash = `ADM-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
     await prisma.novaTransaction.create({
       data: {
         accountId: account.id,
@@ -1262,13 +1375,34 @@ async function adminUpdateUserBalance(req, res, next) {
         status: 'completed',
         source: 'Admin Treasury',
         destination: account.walletAddress,
-        txHash: `ADM-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+        txHash: admTxHash,
         note: note || `Admin ${action === 'subtract' ? 'deducted' : 'credited'} ${amt} ${walletType === 'cash' ? 'USD' : 'NVX'}`,
       },
     });
 
+    const transactionReceipt = await recordAndBroadcastTransaction(
+      {
+        txRef: admTxHash,
+        category: 'coin_transfer',
+        module: 'admin',
+        title: `Admin ${action === 'subtract' ? 'Debit' : 'Credit'} (${amt} ${walletType === 'cash' ? 'USD' : 'NVX'})`,
+        amount: amt,
+        currency: walletType === 'cash' ? 'USD' : 'NVX',
+        status: 'completed',
+        paymentMethod: 'admin_treasury',
+        walletType: 'nexora',
+        sourceWallet: 'Admin Treasury',
+        destinationWallet: account.walletAddress,
+        userEmail: account.email,
+        novaAccountId: account.id,
+        onChainTxHash: admTxHash,
+        note: note || `Admin balance adjustment`,
+      },
+      { admin: true, emails: [account.email], novaAccountIds: [account.id] }
+    );
+
     emitToNovaAccount(account.id, 'nova:balance-updated', { balance: updated.balance });
-    res.json({ user: withLegacyId(updated) });
+    res.json({ user: withLegacyId(updated), transactionReceipt });
   } catch (err) {
     next(err);
   }
@@ -1325,7 +1459,28 @@ async function adminTransfer(req, res, next) {
       },
     });
 
-    res.json({ user: withLegacyId(updated), transaction: withLegacyId(tx) });
+    const transactionReceipt = await recordAndBroadcastTransaction(
+      {
+        txRef: tx.txHash,
+        category: 'coin_transfer',
+        module: 'admin',
+        title: `Admin ${direction === 'debit' ? 'Debit' : 'Credit'} (${amt} ${currency})`,
+        amount: amt,
+        currency,
+        status: 'completed',
+        paymentMethod: 'admin_treasury',
+        walletType: 'nexora',
+        sourceWallet: 'Admin Control Hub',
+        destinationWallet: account.walletAddress,
+        userEmail: account.email,
+        novaAccountId: account.id,
+        onChainTxHash: tx.txHash,
+        note: tx.note,
+      },
+      { admin: true, emails: [account.email], novaAccountIds: [account.id] }
+    );
+
+    res.json({ user: withLegacyId(updated), transaction: withLegacyId(tx), transactionReceipt });
   } catch (err) {
     next(err);
   }
@@ -1624,7 +1779,30 @@ async function adminHandleWithdrawal(req, res, next) {
         data: { balance: { increment: tx.amount } },
       });
     }
-    res.json({ withdrawal: withLegacyId(updated) });
+    let transactionReceipt = null;
+    if (status === 'approved' && tx.status === 'pending') {
+      transactionReceipt = await recordAndBroadcastTransaction(
+        {
+          txRef: tx.txHash || `WDR-${tx.id}`,
+          category: 'withdrawal',
+          module: 'admin',
+          title: `Withdrawal Approved (${tx.amount} ${tx.currency || 'NVX'})`,
+          amount: Number(tx.amount || 0),
+          currency: tx.currency || 'NVX',
+          status: 'completed',
+          paymentMethod: 'nexora',
+          walletType: 'nexora',
+          sourceWallet: tx.source || 'Nexora Wallet',
+          destinationWallet: tx.destination || tx.recipient || 'External Wallet',
+          userEmail: tx.accountEmail || undefined,
+          novaAccountId: tx.accountId || undefined,
+          onChainTxHash: tx.txHash || undefined,
+          note: tx.note || 'Withdrawal approved by admin',
+        },
+        { admin: true, emails: [tx.accountEmail].filter(Boolean), novaAccountIds: [tx.accountId].filter(Boolean) }
+      );
+    }
+    res.json({ withdrawal: withLegacyId(updated), transactionReceipt });
   } catch (err) {
     next(err);
   }
@@ -1655,14 +1833,35 @@ async function adminHandleDeposit(req, res, next) {
     const tx = await prisma.novaTransaction.findUnique({ where: { id } });
     if (!tx) return res.status(404).json({ error: 'Deposit not found.' });
 
+    let transactionReceipt = null;
     if (status === 'approved' && tx.status === 'pending' && tx.accountId) {
       await prisma.novaAccount.update({
         where: { id: tx.accountId },
         data: { balance: { increment: tx.amount } },
       });
+      transactionReceipt = await recordAndBroadcastTransaction(
+        {
+          txRef: tx.txHash || `DEP-${tx.id}`,
+          category: 'deposit',
+          module: 'admin',
+          title: `Deposit Approved (+${tx.amount} ${tx.currency || 'NVX'})`,
+          amount: Number(tx.amount || 0),
+          currency: tx.currency || 'NVX',
+          status: 'completed',
+          paymentMethod: 'nexora',
+          walletType: 'nexora',
+          sourceWallet: tx.source || 'External Deposit',
+          destinationWallet: tx.destination || 'Nexora Wallet',
+          userEmail: tx.accountEmail || undefined,
+          novaAccountId: tx.accountId || undefined,
+          onChainTxHash: tx.txHash || undefined,
+          note: tx.note || 'Deposit verified and credited by admin',
+        },
+        { admin: true, emails: [tx.accountEmail].filter(Boolean), novaAccountIds: [tx.accountId].filter(Boolean) }
+      );
     }
     const updated = await prisma.novaTransaction.update({ where: { id }, data: { status } });
-    res.json({ deposit: withLegacyId(updated) });
+    res.json({ deposit: withLegacyId(updated), transactionReceipt });
   } catch (err) {
     next(err);
   }
@@ -2000,14 +2199,17 @@ async function getStoreCatalog(req, res, next) {
     const coinValuePkr = Math.max(0.01, Number(config.coinValuePkr) || 28);
     const coinValueUsd = Math.max(0.0001, Number(config.coinValueUsd) || 0.1);
     const products = await prisma.product.findMany({
+      where: { isActive: true },
       include: { category: { select: { name: true, slug: true } } },
       orderBy: { createdAt: 'desc' },
       take: 80,
     });
-    const enriched = products.map((p) => ({
-      ...withLegacyId(p),
-      nvxPrice: Number((Number(p.price || 0) / coinValuePkr).toFixed(4)),
-    }));
+    const enriched = products
+      .filter((p) => p.approvalStatus !== 'pending' && p.approvalStatus !== 'rejected')
+      .map((p) => ({
+        ...withLegacyId(p),
+        nvxPrice: Number((Number(p.price || 0) / coinValuePkr).toFixed(4)),
+      }));
     res.json({ products: enriched, coinValuePkr, coinValueUsd });
   } catch (err) {
     next(err);
@@ -2074,8 +2276,73 @@ async function createStoreOrderFromNova(req, res, next) {
   }
 }
 
+async function getCoinMetadata(req, res, next) {
+  try {
+    const config = await getOrCreateNovaConfig();
+    res.json({ metadata: buildCoinMetadataPayload(config) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function adminUpdateCoinMetadata(req, res, next) {
+  try {
+    const config = await getOrCreateNovaConfig();
+    const b = req.body || {};
+    const data = {};
+    if (b.tokenName !== undefined || b.coinName !== undefined) data.coinName = String(b.tokenName ?? b.coinName).trim();
+    if (b.symbol !== undefined || b.coinSymbol !== undefined) data.coinSymbol = String(b.symbol ?? b.coinSymbol).trim().toUpperCase();
+    if (b.decimals !== undefined || b.tokenDecimals !== undefined) data.tokenDecimals = Math.min(18, Math.max(0, Number(b.decimals ?? b.tokenDecimals) || 18));
+    if (b.tokenStandard !== undefined) data.tokenStandard = String(b.tokenStandard).trim();
+    if (b.contractAddress !== undefined || b.tokenContractAddress !== undefined) {
+      data.tokenContractAddress = String(b.contractAddress ?? b.tokenContractAddress).trim();
+    }
+    if (b.testnetContractAddress !== undefined) data.testnetContractAddress = String(b.testnetContractAddress).trim();
+    if (b.networkName !== undefined) data.networkName = String(b.networkName).trim();
+    if (b.chainId !== undefined || b.chainIdDecimal !== undefined) {
+      const dec = Math.max(1, Number(b.chainId ?? b.chainIdDecimal) || 56);
+      data.chainIdDecimal = dec;
+      data.chainIdHex = `0x${dec.toString(16)}`;
+    }
+    if (b.chainIdHex !== undefined) data.chainIdHex = String(b.chainIdHex).trim();
+    if (b.rpcUrl !== undefined) data.rpcUrl = String(b.rpcUrl).trim();
+    if (b.explorerUrl !== undefined) data.explorerUrl = String(b.explorerUrl).trim();
+    if (b.testnetNetworkName !== undefined) data.testnetNetworkName = String(b.testnetNetworkName).trim();
+    if (b.testnetChainIdDecimal !== undefined) {
+      const tdec = Math.max(1, Number(b.testnetChainIdDecimal) || 97);
+      data.testnetChainIdDecimal = tdec;
+      data.testnetChainIdHex = `0x${tdec.toString(16)}`;
+    }
+    if (b.testnetChainIdHex !== undefined) data.testnetChainIdHex = String(b.testnetChainIdHex).trim();
+    if (b.testnetRpcUrl !== undefined) data.testnetRpcUrl = String(b.testnetRpcUrl).trim();
+    if (b.testnetExplorerUrl !== undefined) data.testnetExplorerUrl = String(b.testnetExplorerUrl).trim();
+    if (b.logoUrl !== undefined) data.logoUrl = String(b.logoUrl).trim();
+    if (b.abiJson !== undefined || b.tokenAbiJson !== undefined) {
+      const rawAbi = String(b.abiJson ?? b.tokenAbiJson).trim();
+      if (rawAbi) {
+        JSON.parse(rawAbi); // validate JSON syntax before persisting
+        data.tokenAbiJson = rawAbi;
+      }
+    }
+    if (b.merchantNexoraWallet !== undefined) data.merchantNexoraWallet = String(b.merchantNexoraWallet).trim();
+    if (b.merchantMetamaskWallet !== undefined) data.merchantMetamaskWallet = String(b.merchantMetamaskWallet).trim();
+    if (b.agentAutoFulfill !== undefined) data.agentAutoFulfill = Boolean(b.agentAutoFulfill);
+    if (b.agentName !== undefined) data.agentName = String(b.agentName || 'AURA').trim().slice(0, 32) || 'AURA';
+
+    const updated = await prisma.novaConfig.update({ where: { id: config.id }, data });
+    res.json({ metadata: buildCoinMetadataPayload(updated) });
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      return res.status(400).json({ error: 'Token ABI must be valid JSON.' });
+    }
+    next(err);
+  }
+}
+
 module.exports = {
   getPublicConfig,
+  getCoinMetadata,
+  adminUpdateCoinMetadata,
   getProfile,
   getMiningSession,
   startMining,

@@ -20,6 +20,12 @@ const vendorSchema = z.object({
   webhookUrl: z.string().optional().nullable(),
   stripeConnectedAccountId: z.string().optional().nullable(),
   payoutEmail: z.string().optional().nullable(),
+  preferredWalletType: z.enum(['nexora', 'metamask']).optional().nullable(),
+  nexoraWalletAddress: z.string().optional().nullable(),
+  metamaskWalletAddress: z.string().optional().nullable(),
+  partnerEmail: z.string().optional().nullable(),
+  partnerPhone: z.string().optional().nullable(),
+  partnerRole: z.string().optional().nullable(),
 });
 
 async function createVendor(req, res, next) {

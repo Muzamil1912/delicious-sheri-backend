@@ -54,9 +54,16 @@ function initRealtime(httpServer) {
 
   io.on('connection', (socket) => {
     socket.on('join:admin', () => socket.join('admin'));
-    socket.on('join:rider', (riderId) => socket.join(`rider:${riderId}`));
-    socket.on('join:order', (orderNumber) => socket.join(`customer:${orderNumber}`));
+    socket.on('join:rider', (riderId) => { if (riderId) socket.join(`rider:${riderId}`); });
+    socket.on('join:order', (orderNumber) => { if (orderNumber) socket.join(`customer:${orderNumber}`); });
     socket.on('join:nova', (accountId) => { if (accountId) socket.join(`nova:${accountId}`); });
+    socket.on('join:user', (userId) => { if (userId) socket.join(`user:${userId}`); });
+    socket.on('join:email', (email) => {
+      const clean = String(email || '').trim().toLowerCase();
+      if (clean) socket.join(`email:${clean}`);
+    });
+    socket.on('join:partner', (vendorId) => { if (vendorId) socket.join(`partner:${vendorId}`); });
+    socket.on('join:agent', (sessionId) => { if (sessionId) socket.join(`agent:${sessionId}`); });
     socket.on('join:support', async ({ threadId, accessKey } = {}) => {
       if (!threadId) return;
       try {
@@ -104,8 +111,52 @@ function emitToNovaAccount(accountId, event, payload) {
   if (io && accountId) io.to(`nova:${accountId}`).emit(event, payload);
 }
 
+function emitToUser(userId, event, payload) {
+  if (io && userId) io.to(`user:${userId}`).emit(event, payload);
+}
+
+function emitToEmail(email, event, payload) {
+  const clean = String(email || '').trim().toLowerCase();
+  if (io && clean) io.to(`email:${clean}`).emit(event, payload);
+}
+
+function emitToPartner(vendorId, event, payload) {
+  if (io && vendorId) io.to(`partner:${vendorId}`).emit(event, payload);
+}
+
+function emitTransactionCompleted(targets = {}, payload) {
+  if (!io || !payload) return;
+  const rooms = new Set();
+  if (targets.admin) rooms.add('admin');
+  if (targets.orderNumber) rooms.add(`customer:${targets.orderNumber}`);
+  for (const uid of targets.userIds || []) if (uid) rooms.add(`user:${uid}`);
+  for (const em of targets.emails || []) {
+    const clean = String(em || '').trim().toLowerCase();
+    if (clean) rooms.add(`email:${clean}`);
+  }
+  for (const rid of targets.riderIds || []) if (rid) rooms.add(`rider:${rid}`);
+  for (const vid of targets.vendorIds || []) if (vid) rooms.add(`partner:${vid}`);
+  for (const nid of targets.novaAccountIds || []) if (nid) rooms.add(`nova:${nid}`);
+  if (rooms.size > 0) {
+    io.to(Array.from(rooms)).emit('transaction:completed', payload);
+  }
+}
+
 function emitAll(event, payload) {
   if (io) io.emit(event, payload);
 }
 
-module.exports = { getAllowedOrigins, initRealtime, emitToAdmin, emitToRider, emitToOrderWatchers, emitToSupport, emitToNovaAccount, emitAll };
+module.exports = {
+  getAllowedOrigins,
+  initRealtime,
+  emitToAdmin,
+  emitToRider,
+  emitToOrderWatchers,
+  emitToSupport,
+  emitToNovaAccount,
+  emitToUser,
+  emitToEmail,
+  emitToPartner,
+  emitTransactionCompleted,
+  emitAll,
+};

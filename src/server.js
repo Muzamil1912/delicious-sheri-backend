@@ -31,6 +31,9 @@ const courierRoutes = require('./routes/courier.routes');
 const supportRoutes = require('./routes/support.routes');
 const novaRoutes = require('./routes/nova.routes');
 const adminNovaRoutes = require('./routes/adminNova.routes');
+const agentRoutes = require('./routes/agent.routes');
+const partnerRoutes = require('./routes/partner.routes');
+const transactionRoutes = require('./routes/transaction.routes');
 
 const { errorHandler, notFound } = require('./middleware/error.middleware');
 const { getAllowedOrigins, initRealtime } = require('./realtime');
@@ -91,6 +94,9 @@ app.use('/api/vendor', vendorRoutes);
 app.use('/api/vendor-import', vendorImportRoutes);
 app.use('/api/nova', novaRoutes);
 app.use('/api/admin/nova', authLimiter, adminNovaRoutes);
+app.use('/api/agent', agentRoutes);
+app.use('/api/partners', authLimiter, partnerRoutes);
+app.use('/api/transactions', transactionRoutes);
 
 app.use(notFound);
 app.use(errorHandler);

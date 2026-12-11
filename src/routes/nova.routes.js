@@ -2,9 +2,10 @@ const router = require('express').Router();
 const ctrl = require('../controllers/nova.controller');
 const { requireNovaUser } = require('../middleware/novaAuth.middleware');
 
-// Public config & ads
+// Public config, coin metadata & ads
 router.get('/config', ctrl.getPublicConfig);
 router.get('/users/config', ctrl.getPublicConfig);
+router.get('/coin-metadata', ctrl.getCoinMetadata);
 router.get('/ads', ctrl.getPageAds);
 router.get('/users/ads/:page', ctrl.getPageAds);
 router.post('/ads/:id/event', ctrl.trackAdEvent);

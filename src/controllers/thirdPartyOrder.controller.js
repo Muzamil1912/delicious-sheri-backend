@@ -5,6 +5,7 @@ const { computePrice } = require('../utils/pricing');
 const { notifyVendorOfOrder } = require('../utils/vendorNotify');
 const stripeConnect = require('../services/payments/stripeConnect');
 const { recordCommissionSplit } = require('../services/commissionSplit');
+const { settleOrderDeliveryAndVendorCryptoPayouts } = require('../services/cryptoSettlement');
 
 // Called from order.controller.js right after an order is created. Groups
 // the order's vendor-sourced items by vendor, computes each vendor's
@@ -118,6 +119,9 @@ async function updateTracking(req, res, next) {
     const id = asId(req.params.id);
     const data = trackingSchema.parse(req.body);
     const record = await prisma.thirdPartyOrder.update({ where: { id }, data });
+    if (data.dispatchStatus === 'delivered' && record.orderId) {
+      await settleOrderDeliveryAndVendorCryptoPayouts(record.orderId, 'admin').catch(() => {});
+    }
     res.json({ record });
   } catch (err) {
     if (err.name === 'ZodError') return res.status(400).json({ error: err.errors[0].message });

@@ -26,7 +26,8 @@ async function listProducts(req, res, next) {
       include: { category: true, vendor: true },
       orderBy: { createdAt: 'desc' },
     });
-    res.json({ products: products.map(sanitizePublicProduct) });
+    const visible = products.filter((p) => p.approvalStatus !== 'pending' && p.approvalStatus !== 'rejected');
+    res.json({ products: visible.map(sanitizePublicProduct) });
   } catch (err) {
     next(err);
   }
@@ -38,7 +39,9 @@ async function getProductBySlug(req, res, next) {
       where: { slug: req.params.slug },
       include: { category: true, vendor: true },
     });
-    if (!product || !product.isActive) return res.status(404).json({ error: 'Product not found.' });
+    if (!product || !product.isActive || product.approvalStatus === 'pending' || product.approvalStatus === 'rejected') {
+      return res.status(404).json({ error: 'Product not found.' });
+    }
     res.json({ product: sanitizePublicProduct(product) });
   } catch (err) {
     next(err);

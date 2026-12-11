@@ -66,6 +66,9 @@ model Product {
   fastestDeliveryDays Int?
   standardDeliveryDays Int?
   courierCompanyId String? @db.ObjectId
+  approvalStatus String? // approved | pending | rejected
+  rejectionNote String?
+  submittedByVendorId String? @db.ObjectId
   createdAt    DateTime    @default(now())
   updatedAt    DateTime    @updatedAt
   orderItems   OrderItem[]
@@ -189,6 +192,16 @@ model Vendor {
   webhookUrl               String? // THEIR endpoint — we POST order/shipping details here on checkout
   stripeConnectedAccountId String? // Stripe Connect account id — enables automated split payments (needs a real Stripe account)
   payoutEmail              String? // fallback payout contact if not using Stripe Connect
+  partnerEmail             String?
+  partnerPasswordHash      String?
+  partnerPhone             String?
+  partnerRole              String? // seller | advertiser | both
+  approvalStatus           String? // approved | pending | rejected
+  preferredWalletType      String? // nexora | metamask
+  nexoraWalletAddress      String?
+  metamaskWalletAddress    String?
+  nvxTotalEarned           Float?
+  nvxPendingPayout         Float?
   thirdPartyOrders         ThirdPartyOrder[]
   importedItems            VendorImportItem[]
 }
@@ -231,6 +244,13 @@ model ThirdPartyOrder {
 
   disputeStatus String  @default("none") // none | open | resolved
   disputeNotes  String?
+
+  coinAmountOwed          Float?
+  coinPayoutStatus        String? // pending | completed | failed
+  coinPayoutWalletType    String? // nexora | metamask
+  coinPayoutWalletAddress String?
+  coinPayoutTxHash        String?
+  coinPaidAt              DateTime?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -474,6 +494,26 @@ model NovaConfig {
   entryPopupMessage        String   @default("Enable sponsor ads on your session to unlock boosted NVX cloud mining speeds.")
   entryPopupAllowAdToggle  Boolean  @default(true)
   entryPopupCtaLabel       String   @default("Continue & Enable Ads")
+  tokenContractAddress     String?
+  testnetContractAddress   String?
+  tokenDecimals            Int?
+  tokenStandard            String?
+  networkName              String?
+  chainIdDecimal           Int?
+  chainIdHex               String?
+  rpcUrl                   String?
+  explorerUrl              String?
+  testnetNetworkName       String?
+  testnetChainIdDecimal    Int?
+  testnetChainIdHex        String?
+  testnetRpcUrl            String?
+  testnetExplorerUrl       String?
+  logoUrl                  String?
+  tokenAbiJson             String?
+  merchantNexoraWallet     String?
+  merchantMetamaskWallet   String?
+  agentAutoFulfill         Boolean?
+  agentName                String?
   updatedAt                DateTime @updatedAt
 }
 
@@ -559,24 +599,30 @@ model NovaHardwareProduct {
 }
 
 model NovaAd {
-  id            String   @id @default(auto()) @map("_id") @db.ObjectId
-  title         String
-  network       String?  @default("Third-Party Sponsor")
-  mediaType     String   @default("image") // image | video | script | text
-  imageUrl      String?
-  videoUrl      String?
-  targetUrl     String?
-  code          String?
-  displayPages  Json?
-  position      String   @default("top") // top | floating | middle | coin | background
-  cpmRateUsd    Float    @default(2.5)
-  costPerMinUsd Float    @default(0.015)
-  width         String?  @default("100%")
-  height        String?  @default("auto")
-  impressions   Int      @default(0)
-  clicks        Int      @default(0)
-  isActive      Boolean  @default(true)
-  createdAt     DateTime @default(now())
+  id              String   @id @default(auto()) @map("_id") @db.ObjectId
+  title           String
+  network         String?  @default("Third-Party Sponsor")
+  mediaType       String   @default("image") // image | video | script | text
+  imageUrl        String?
+  videoUrl        String?
+  targetUrl       String?
+  code            String?
+  displayPages    Json?
+  position        String   @default("top") // top | floating | middle | coin | background
+  cpmRateUsd      Float    @default(2.5)
+  costPerMinUsd   Float    @default(0.015)
+  width           String?  @default("100%")
+  height          String?  @default("auto")
+  impressions     Int      @default(0)
+  clicks          Int      @default(0)
+  isActive        Boolean  @default(true)
+  vendorId        String?  @db.ObjectId
+  advertiserName  String?
+  advertiserEmail String?
+  approvalStatus  String? // approved | pending | rejected
+  rejectionNote   String?
+  budgetUsd       Float?
+  createdAt       DateTime @default(now())
 }
 
 model NovaSurvey {
@@ -613,4 +659,43 @@ model NovaNotification {
   createdBy   String?  @default("admin")
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+}
+
+model PlatformTransaction {
+  id                String   @id @default(auto()) @map("_id") @db.ObjectId
+  txRef             String   @unique
+  category          String   // order_payment | coin_transfer | merchant_route | vendor_payout | rider_payout | hardware_purchase | boost_purchase | deposit | withdrawal | wallet_credit
+  module            String   // customer | admin | rider | nexvora | partner
+  title             String
+  amount            Float
+  currency          String   // NVX | PKR | USD | BTC
+  secondaryAmount   Float?
+  secondaryCurrency String?
+  status            String   @default("completed") // completed | pending | failed
+  paymentMethod     String?  // nvx | nexora | metamask | cod | card | easypaisa | jazzcash | bitcoin
+  walletType        String?  // nexora | metamask | store_wallet | fiat
+  sourceWallet      String?
+  destinationWallet String?
+  orderId           String?  @db.ObjectId
+  orderNumber       String?
+  userId            String?
+  userEmail         String?
+  riderId           String?
+  vendorId          String?
+  novaAccountId     String?
+  onChainTxHash     String?
+  note              String?
+  meta              Json?
+  createdAt         DateTime @default(now())
+}
+
+model AgentActivityLog {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  sessionId   String?
+  actorRole   String   // system | admin | customer | rider | partner
+  actionType  String   // order_verified | courier_dispatched | rider_assigned | vendor_paid | command_executed | navigation
+  summary     String
+  orderNumber String?
+  meta        Json?
+  createdAt   DateTime @default(now())
 }
