@@ -23,14 +23,14 @@ const BLOCKED_POPUP_CATEGORIES = new Set([
   'withdraw',
   'admin_debit',
   'admin_credit',
+  'manual_payment',
+  'direct_payment',
   'order_payment',
   'merchant_route',
 ]);
 
 const ALLOWED_POPUP_CATEGORIES = new Set([
   'p2p_transfer',
-  'manual_payment',
-  'direct_payment',
 ]);
 
 const BLOCKED_TX_REF_PREFIXES = [
@@ -48,6 +48,7 @@ const BLOCKED_TX_REF_PREFIXES = [
   'NVX-ORD-',
   'MM-ORD-',
   'ADM-',
+  'TRN-',
 ];
 
 const AUTOMATED_TEXT_RE = /cloud\s*(ad-)?mining|cold\s*mining|background\s*cloud\s*mining|ad\s*bonus|ad\s*revenue\s*pool|auto\s*vendor\s*payout|delivery\s*fee\s*credited|platform\s*escrow|mining\s*node|recurring/i;
@@ -79,8 +80,8 @@ function isPopupEligibleReceipt(receipt) {
   if (AUTOMATED_TEXT_RE.test(combinedText)) return false;
 
   if (ALLOWED_POPUP_CATEGORIES.has(category)) return true;
-  if (meta.isP2P === true || meta.isManualPayment === true || meta.popupEligible === true) return true;
-  if ((category === 'coin_transfer' || category === 'transfer') && (txRef.startsWith('P2P-') || meta.transferType === 'p2p-transfer')) {
+  if (meta.isP2P === true || meta.transferType === 'p2p-transfer') return true;
+  if ((category === 'coin_transfer' || category === 'transfer') && txRef.startsWith('P2P-')) {
     return true;
   }
 

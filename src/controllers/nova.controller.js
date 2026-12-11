@@ -1567,8 +1567,8 @@ async function adminTransfer(req, res, next) {
         note: note || (isManualCredit ? `Direct manual transfer from ${manualSender.name} to ${manualRecipient.name}` : `Admin debit (${amt} ${currency})`),
         meta: {
           isManualPayment: isManualCredit,
-          popupEligible: isManualCredit,
-          suppressPopup: !isManualCredit,
+          popupEligible: false,
+          suppressPopup: true,
           sender: manualSender,
           recipient: manualRecipient,
         },
@@ -1594,16 +1594,16 @@ async function adminTransfer(req, res, next) {
         note: tx.note,
         meta: {
           isManualPayment: isManualCredit,
-          popupEligible: isManualCredit,
-          suppressPopup: !isManualCredit,
+          popupEligible: false,
+          suppressPopup: true,
           parentTxRef: tx.txHash,
           sender: manualSender,
           recipient: manualRecipient,
         },
       },
       {
-        admin: isManualCredit,
-        broadcastPopup: isManualCredit,
+        admin: false,
+        broadcastPopup: false,
         emails: [account.email],
         novaAccountIds: [account.id],
       }

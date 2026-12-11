@@ -195,7 +195,18 @@ async function listMyTransactions(req, res, next) {
   try {
     const iden = await resolveOptionalIdentity(req);
     const { search = '', category = 'all', currency = 'all', status = 'all', orderNumber = '', txRef = '', popupOnly = '', limit = 150 } = req.query;
-    const onlyPopupEligible = String(popupOnly).toLowerCase() === '1' || String(popupOnly).toLowerCase() === 'true';
+    // Detect both explicit ?popupOnly=1 AND legacy Nexvora modal polling (?limit=5 with no search/currency/category filters)
+    const isLegacyModalPoll =
+      String(req.query.limit || '') === '5' &&
+      req.query.search === undefined &&
+      req.query.currency === undefined &&
+      req.query.category === undefined &&
+      !String(orderNumber || '').trim() &&
+      !String(txRef || '').trim();
+    const onlyPopupEligible =
+      String(popupOnly).toLowerCase() === '1' ||
+      String(popupOnly).toLowerCase() === 'true' ||
+      isLegacyModalPoll;
 
     const cleanOrderNo = String(orderNumber || '').trim();
     const cleanTxRef = String(txRef || '').trim();
