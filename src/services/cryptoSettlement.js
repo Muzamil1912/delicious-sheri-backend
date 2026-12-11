@@ -346,9 +346,11 @@ async function settleOrderDeliveryAndVendorCryptoPayouts(orderId, actor = 'syste
         novaAccountId: vendorNovaAccount?.id || undefined,
         onChainTxHash: payoutTxHash,
         note: `Delivery confirmed (${actor}) — automatically transferred ${vendorNvx} NVX to ${vendor.name} (${walletType})`,
+        meta: { automated: true, popupEligible: false, suppressPopup: true },
       },
       {
-        admin: true,
+        admin: false,
+        broadcastPopup: false,
         orderNumber: order.orderNumber,
         vendorIds: [vendor.id],
         emails: [vendor.partnerEmail].filter(Boolean),
@@ -383,8 +385,9 @@ async function settleOrderDeliveryAndVendorCryptoPayouts(orderId, actor = 'syste
             orderNumber: order.orderNumber,
             riderId: order.riderId,
             note: `Delivery confirmed for ${order.orderNumber} — delivery fee credited to rider wallet`,
+            meta: { automated: true, popupEligible: false, suppressPopup: true },
           },
-          { admin: true, riderIds: [order.riderId], orderNumber: order.orderNumber }
+          { admin: false, broadcastPopup: false, riderIds: [order.riderId], orderNumber: order.orderNumber }
         );
         receipts.push(riderReceipt);
       }

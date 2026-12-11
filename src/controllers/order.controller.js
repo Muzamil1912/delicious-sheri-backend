@@ -388,9 +388,11 @@ async function createOrder(req, res, next) {
         note: isCoinPay
           ? `Routed ${coinRouteMeta.requiredNvx} NVX (Rs ${Number(order.total).toLocaleString()}) to Merchant Wallet`
           : `Order ${order.orderNumber} created cleanly (${order.paymentMethod.toUpperCase()})`,
+        meta: { popupEligible: false, suppressPopup: true },
       },
       {
-        admin: true,
+        admin: false,
+        broadcastPopup: false,
         orderNumber: order.orderNumber,
         userIds: order.userId ? [order.userId] : [],
         emails: [order.guestEmail, req.user?.email].filter(Boolean),

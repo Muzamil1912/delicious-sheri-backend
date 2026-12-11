@@ -1,6 +1,6 @@
 const prisma = require('../utils/db');
 const { verifyToken } = require('../utils/jwt');
-const { formatReceipt } = require('../services/transactionBus');
+const { formatReceipt, isPopupEligibleReceipt } = require('../services/transactionBus');
 
 async function resolveOptionalIdentity(req) {
   const identity = { isAdmin: false, userId: null, email: null, riderId: null, vendorId: null, novaAccountId: null };
@@ -101,12 +101,16 @@ async function listAdminTransactions(req, res, next) {
     }
 
     for (const n of novaRows) {
+      const nMeta = n.meta && typeof n.meta === 'object' ? n.meta : null;
+      const parentRef = nMeta?.parentTxRef || null;
       const ref = n.txHash || `NOVA-${n.id}`;
-      if (seenRefs.has(ref)) continue;
+      if (seenRefs.has(ref) || (parentRef && seenRefs.has(parentRef))) continue;
       seenRefs.add(ref);
-      combined.push({
+      if (parentRef) seenRefs.add(parentRef);
+      const rowObj = {
         id: n.id,
         txRef: ref,
+        parentTxRef: parentRef,
         category: n.type || 'coin_transfer',
         module: 'nexvora',
         title: n.note || `NexVora ${n.type}`,
@@ -119,6 +123,14 @@ async function listAdminTransactions(req, res, next) {
         walletType: 'nexora',
         sourceWallet: n.source || null,
         destinationWallet: n.destination || null,
+        senderName: nMeta?.sender?.name || null,
+        senderEmail: nMeta?.sender?.email || null,
+        senderWallet: nMeta?.sender?.walletAddress || n.source || null,
+        recipientName: nMeta?.recipient?.name || null,
+        recipientEmail: nMeta?.recipient?.email || n.recipient || null,
+        recipientWallet: nMeta?.recipient?.walletAddress || n.destination || null,
+        isP2P: Boolean(nMeta?.isP2P || n.type === 'p2p_transfer'),
+        isManualPayment: Boolean(nMeta?.isManualPayment || n.type === 'manual_payment'),
         orderId: null,
         orderNumber: null,
         userId: null,
@@ -128,8 +140,11 @@ async function listAdminTransactions(req, res, next) {
         novaAccountId: n.accountId || null,
         onChainTxHash: n.txHash || null,
         note: n.note || null,
+        meta: nMeta,
         timestamp: new Date(n.createdAt).toISOString(),
-      });
+      };
+      rowObj.popupEligible = isPopupEligibleReceipt(rowObj);
+      combined.push(rowObj);
     }
 
     for (const o of recentOrders) {
@@ -179,7 +194,8 @@ async function listAdminTransactions(req, res, next) {
 async function listMyTransactions(req, res, next) {
   try {
     const iden = await resolveOptionalIdentity(req);
-    const { search = '', category = 'all', currency = 'all', status = 'all', orderNumber = '', txRef = '', limit = 150 } = req.query;
+    const { search = '', category = 'all', currency = 'all', status = 'all', orderNumber = '', txRef = '', popupOnly = '', limit = 150 } = req.query;
+    const onlyPopupEligible = String(popupOnly).toLowerCase() === '1' || String(popupOnly).toLowerCase() === 'true';
 
     const cleanOrderNo = String(orderNumber || '').trim();
     const cleanTxRef = String(txRef || '').trim();
@@ -209,6 +225,7 @@ async function listMyTransactions(req, res, next) {
     for (const r of platformRows) {
       const f = formatReceipt(r);
       seen.add(f.txRef);
+      if (f.parentTxRef) seen.add(f.parentTxRef);
       list.push(f);
     }
 
@@ -219,12 +236,16 @@ async function listMyTransactions(req, res, next) {
         take: 100,
       });
       for (const n of nRows) {
+        const nMeta = n.meta && typeof n.meta === 'object' ? n.meta : null;
+        const parentRef = nMeta?.parentTxRef || null;
         const ref = n.txHash || `NOVA-${n.id}`;
-        if (seen.has(ref)) continue;
+        if (seen.has(ref) || (parentRef && seen.has(parentRef))) continue;
         seen.add(ref);
-        list.push({
+        if (parentRef) seen.add(parentRef);
+        const rowObj = {
           id: n.id,
           txRef: ref,
+          parentTxRef: parentRef,
           category: n.type || 'coin_transfer',
           module: 'nexvora',
           title: n.note || `NexVora ${n.type}`,
@@ -237,6 +258,14 @@ async function listMyTransactions(req, res, next) {
           walletType: 'nexora',
           sourceWallet: n.source || null,
           destinationWallet: n.destination || null,
+          senderName: nMeta?.sender?.name || null,
+          senderEmail: nMeta?.sender?.email || null,
+          senderWallet: nMeta?.sender?.walletAddress || n.source || null,
+          recipientName: nMeta?.recipient?.name || null,
+          recipientEmail: nMeta?.recipient?.email || n.recipient || null,
+          recipientWallet: nMeta?.recipient?.walletAddress || n.destination || null,
+          isP2P: Boolean(nMeta?.isP2P || n.type === 'p2p_transfer'),
+          isManualPayment: Boolean(nMeta?.isManualPayment || n.type === 'manual_payment'),
           orderId: null,
           orderNumber: null,
           userId: null,
@@ -246,13 +275,19 @@ async function listMyTransactions(req, res, next) {
           novaAccountId: n.accountId || null,
           onChainTxHash: n.txHash || null,
           note: n.note || null,
+          meta: nMeta,
           timestamp: new Date(n.createdAt).toISOString(),
-        });
+        };
+        rowObj.popupEligible = isPopupEligibleReceipt(rowObj);
+        list.push(rowObj);
       }
     }
 
     list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-    const filtered = filterRows(list, { search, category, currency, status, module: 'all' });
+    let filtered = filterRows(list, { search, category, currency, status, module: 'all' });
+    if (onlyPopupEligible) {
+      filtered = filtered.filter((r) => r.popupEligible === true);
+    }
 
     res.json({ total: filtered.length, transactions: filtered });
   } catch (err) {

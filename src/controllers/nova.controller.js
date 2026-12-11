@@ -767,8 +767,9 @@ async function buyBoost(req, res, next) {
         novaAccountId: account.id,
         onChainTxHash: boostTxHash,
         note: `Activated ${pkg.name} (${pkg.multiplier}x mining multiplier)`,
+        meta: { popupEligible: false, suppressPopup: true },
       },
-      { admin: true, emails: [account.email], novaAccountIds: [account.id] }
+      { admin: false, broadcastPopup: false, emails: [account.email], novaAccountIds: [account.id] }
     );
     automateHardwareOrMiningPurchase({ account, itemName: pkg.name, amountNvx: pkg.price, txRef: boostTxHash }).catch(() => {});
 
@@ -900,8 +901,9 @@ async function transferFunds(req, res, next) {
           novaAccountId: account.id,
           onChainTxHash: tx.txHash,
           note: tx.note,
+          meta: { popupEligible: false, suppressPopup: true },
         },
-        { admin: true, userIds: [dsUser.id], emails: [account.email], novaAccountIds: [account.id] }
+        { admin: false, broadcastPopup: false, userIds: [dsUser.id], emails: [account.email], novaAccountIds: [account.id] }
       );
       return res.json({ message: `Converted ${amountNum} NVX to Rs ${pkrCredit} in your Delicious Sheri Wallet!`, pkrCredit, transaction: withLegacyId(tx), transactionReceipt });
     } else if (type === 'p2p-transfer') {
@@ -918,21 +920,120 @@ async function transferFunds(req, res, next) {
         prisma.novaAccount.update({ where: { id: target.id }, data: { balance: { increment: amountNum } } }),
       ]);
 
+      const p2pTxRef = `P2P-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+      const senderInfo = {
+        id: account.id,
+        name: account.name || account.email,
+        email: account.email,
+        walletAddress: account.walletAddress,
+      };
+      const recipientInfo = {
+        id: target.id,
+        name: target.name || target.email,
+        email: target.email,
+        walletAddress: target.walletAddress,
+      };
+      const senderLabel = senderInfo.name && senderInfo.name !== senderInfo.email
+        ? `${senderInfo.name} (${senderInfo.email})`
+        : senderInfo.email || senderInfo.walletAddress;
+      const recipientLabel = recipientInfo.name && recipientInfo.name !== recipientInfo.email
+        ? `${recipientInfo.name} (${recipientInfo.email})`
+        : recipientInfo.email || recipientInfo.walletAddress;
+
       await prisma.novaTransaction.create({
         data: {
           accountId: target.id,
           accountEmail: target.email,
           accountName: target.name,
-          type: 'transfer',
+          type: 'p2p_transfer',
           amount: amountNum,
           currency: 'NVX',
           usdValue: amountNum * (config.coinValueUsd || 0.1),
           status: 'completed',
-          source: account.email,
-          destination: target.walletAddress,
+          recipient: target.email,
+          source: account.walletAddress || account.email,
+          destination: target.walletAddress || target.email,
           txHash: `P2P-IN-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
-          note: `Received ${amountNum} NVX from ${account.email}`,
+          note: `Received ${amountNum} NVX from ${senderLabel}`,
+          meta: {
+            isP2P: true,
+            popupEligible: true,
+            transferType: 'p2p-transfer',
+            direction: 'received',
+            parentTxRef: p2pTxRef,
+            sender: senderInfo,
+            recipient: recipientInfo,
+          },
         },
+      });
+
+      const tx = await prisma.novaTransaction.create({
+        data: {
+          accountId: account.id,
+          accountEmail: account.email,
+          accountName: account.name,
+          type: 'p2p_transfer',
+          amount: amountNum,
+          currency: 'NVX',
+          usdValue: amountNum * (config.coinValueUsd || 0.1),
+          status: 'completed',
+          recipient: target.email,
+          source: account.walletAddress || account.email,
+          destination: target.walletAddress || target.email,
+          txHash: p2pTxRef,
+          note: `Sent ${amountNum} NVX from ${senderLabel} to ${recipientLabel}`,
+          meta: {
+            isP2P: true,
+            popupEligible: true,
+            transferType: 'p2p-transfer',
+            direction: 'sent',
+            parentTxRef: p2pTxRef,
+            sender: senderInfo,
+            recipient: recipientInfo,
+          },
+        },
+      });
+
+      const transactionReceipt = await recordAndBroadcastTransaction(
+        {
+          txRef: p2pTxRef,
+          category: 'p2p_transfer',
+          module: 'nexvora',
+          title: `P2P Coin Transfer (${amountNum} NVX)`,
+          amount: amountNum,
+          currency: 'NVX',
+          secondaryAmount: Number((amountNum * (config.coinValuePkr || 28)).toFixed(2)),
+          secondaryCurrency: 'PKR',
+          status: 'completed',
+          paymentMethod: 'nexora',
+          walletType: 'nexora',
+          sourceWallet: account.walletAddress || account.email,
+          destinationWallet: target.walletAddress || target.email,
+          userEmail: account.email,
+          novaAccountId: account.id,
+          onChainTxHash: p2pTxRef,
+          note: `Transferred ${amountNum} NVX from ${senderLabel} to ${recipientLabel}`,
+          meta: {
+            isP2P: true,
+            popupEligible: true,
+            transferType: 'p2p-transfer',
+            parentTxRef: p2pTxRef,
+            sender: senderInfo,
+            recipient: recipientInfo,
+          },
+        },
+        {
+          admin: false,
+          broadcastPopup: true,
+          emails: [account.email, target.email].filter(Boolean),
+          novaAccountIds: [account.id, target.id].filter(Boolean),
+        }
+      );
+
+      return res.json({
+        message: `Transferred ${amountNum} NVX to ${recipientLabel}`,
+        transaction: withLegacyId(tx),
+        transactionReceipt,
       });
     } else if (type === 'external-withdraw') {
       if (account.balance < amountNum) return res.status(400).json({ error: 'Insufficient NVX balance.' });
@@ -951,27 +1052,19 @@ async function transferFunds(req, res, next) {
       });
     }
 
-    let p2pTargetAccount = null;
-    if (type === 'p2p-transfer') {
-      const targetEmailCheck = String(recipient || '').trim().toLowerCase();
-      p2pTargetAccount = await prisma.novaAccount.findFirst({
-        where: { OR: [{ email: targetEmailCheck }, { walletAddress: String(recipient || '').trim() }] },
-      }).catch(() => null);
-    }
-
     const tx = await prisma.novaTransaction.create({
       data: {
         accountId: account.id,
         accountEmail: account.email,
         accountName: account.name,
-        type: type === 'p2p-transfer' ? 'transfer' : 'withdraw',
+        type: 'withdraw',
         amount: amountNum,
         currency: 'NVX',
         usdValue: amountNum * (config.coinValueUsd || 0.1),
         status: type === 'external-withdraw' ? 'pending' : 'completed',
         recipient: recipient || 'INTERNAL_BRIDGE',
         source: sourceLabel || account.walletAddress || 'Mining Wallet',
-        destination: destLabel || p2pTargetAccount?.walletAddress || recipient || 'Bridge Vault',
+        destination: destLabel || recipient || 'Bridge Vault',
         txHash: `TX-${crypto.randomBytes(7).toString('hex').toUpperCase()}`,
         note: `${type} (${amountNum} NVX)`,
       },
@@ -980,9 +1073,9 @@ async function transferFunds(req, res, next) {
     const transactionReceipt = await recordAndBroadcastTransaction(
       {
         txRef: tx.txHash,
-        category: 'coin_transfer',
+        category: type === 'external-withdraw' ? 'withdrawal' : 'wallet_credit',
         module: 'nexvora',
-        title: type === 'p2p-transfer' ? `Coin Transfer (${amountNum} NVX)` : `Wallet Transfer (${type})`,
+        title: `Wallet Transfer (${type})`,
         amount: amountNum,
         currency: 'NVX',
         secondaryAmount: Number((amountNum * (config.coinValuePkr || 28)).toFixed(2)),
@@ -995,14 +1088,14 @@ async function transferFunds(req, res, next) {
         userEmail: account.email,
         novaAccountId: account.id,
         onChainTxHash: tx.txHash,
-        note: type === 'p2p-transfer'
-          ? `Transferred ${amountNum} NVX from ${account.walletAddress} to ${p2pTargetAccount?.walletAddress || recipient}`
-          : tx.note,
+        note: tx.note,
+        meta: { popupEligible: false, suppressPopup: true, transferType: type },
       },
       {
-        admin: true,
-        emails: [account.email, p2pTargetAccount?.email].filter(Boolean),
-        novaAccountIds: [account.id, p2pTargetAccount?.id].filter(Boolean),
+        admin: false,
+        broadcastPopup: false,
+        emails: [account.email].filter(Boolean),
+        novaAccountIds: [account.id].filter(Boolean),
       }
     );
 
@@ -1104,8 +1197,9 @@ async function buyProduct(req, res, next) {
         novaAccountId: account.id,
         onChainTxHash: rigTxHash,
         note: `Purchased ${product.name} (+${boost} TH/s)`,
+        meta: { popupEligible: false, suppressPopup: true },
       },
-      { admin: true, emails: [account.email], novaAccountIds: [account.id] }
+      { admin: false, broadcastPopup: false, emails: [account.email], novaAccountIds: [account.id] }
     );
     automateHardwareOrMiningPurchase({ account, itemName: product.name, amountNvx: product.price, txRef: rigTxHash }).catch(() => {});
 
@@ -1383,7 +1477,7 @@ async function adminUpdateUserBalance(req, res, next) {
     const transactionReceipt = await recordAndBroadcastTransaction(
       {
         txRef: admTxHash,
-        category: 'coin_transfer',
+        category: action === 'subtract' ? 'admin_debit' : 'admin_credit',
         module: 'admin',
         title: `Admin ${action === 'subtract' ? 'Debit' : 'Credit'} (${amt} ${walletType === 'cash' ? 'USD' : 'NVX'})`,
         amount: amt,
@@ -1397,8 +1491,9 @@ async function adminUpdateUserBalance(req, res, next) {
         novaAccountId: account.id,
         onChainTxHash: admTxHash,
         note: note || `Admin balance adjustment`,
+        meta: { popupEligible: false, suppressPopup: true },
       },
-      { admin: true, emails: [account.email], novaAccountIds: [account.id] }
+      { admin: false, broadcastPopup: false, emails: [account.email], novaAccountIds: [account.id] }
     );
 
     emitToNovaAccount(account.id, 'nova:balance-updated', { balance: updated.balance });
@@ -1442,42 +1537,76 @@ async function adminTransfer(req, res, next) {
     const updated = await prisma.novaAccount.update({ where: { id: account.id }, data: { [field]: nextVal } });
     const config = await getOrCreateNovaConfig();
 
+    const isManualCredit = direction !== 'debit';
+    const manualSender = {
+      name: req.admin?.username || req.user?.name || 'Platform Admin',
+      email: req.admin?.email || req.user?.email || 'admin@delicious-sheri',
+      walletAddress: 'Admin Control Hub',
+    };
+    const manualRecipient = {
+      id: account.id,
+      name: account.name || account.email,
+      email: account.email,
+      walletAddress: account.walletAddress,
+    };
+
     const tx = await prisma.novaTransaction.create({
       data: {
         accountId: account.id,
         accountEmail: account.email,
         accountName: account.name,
-        type: direction === 'debit' ? 'admin_debit' : 'admin_credit',
+        type: direction === 'debit' ? 'admin_debit' : 'manual_payment',
         amount: amt,
         currency,
         usdValue: currency === 'USD' ? amt : amt * (config.coinValueUsd || 0.1),
         status: 'completed',
-        source: 'Admin Control Hub',
+        recipient: account.email,
+        source: manualSender.name,
         destination: account.walletAddress,
         txHash: `TRN-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
-        note: note || `Admin ${direction} (${amt} ${currency})`,
+        note: note || (isManualCredit ? `Direct manual transfer from ${manualSender.name} to ${manualRecipient.name}` : `Admin debit (${amt} ${currency})`),
+        meta: {
+          isManualPayment: isManualCredit,
+          popupEligible: isManualCredit,
+          suppressPopup: !isManualCredit,
+          sender: manualSender,
+          recipient: manualRecipient,
+        },
       },
     });
 
     const transactionReceipt = await recordAndBroadcastTransaction(
       {
         txRef: tx.txHash,
-        category: 'coin_transfer',
+        category: isManualCredit ? 'manual_payment' : 'admin_debit',
         module: 'admin',
-        title: `Admin ${direction === 'debit' ? 'Debit' : 'Credit'} (${amt} ${currency})`,
+        title: isManualCredit ? `Direct Payment (${amt} ${currency})` : `Admin Debit (${amt} ${currency})`,
         amount: amt,
         currency,
         status: 'completed',
-        paymentMethod: 'admin_treasury',
+        paymentMethod: 'manual_transfer',
         walletType: 'nexora',
-        sourceWallet: 'Admin Control Hub',
+        sourceWallet: manualSender.walletAddress,
         destinationWallet: account.walletAddress,
         userEmail: account.email,
         novaAccountId: account.id,
         onChainTxHash: tx.txHash,
         note: tx.note,
+        meta: {
+          isManualPayment: isManualCredit,
+          popupEligible: isManualCredit,
+          suppressPopup: !isManualCredit,
+          parentTxRef: tx.txHash,
+          sender: manualSender,
+          recipient: manualRecipient,
+        },
       },
-      { admin: true, emails: [account.email], novaAccountIds: [account.id] }
+      {
+        admin: isManualCredit,
+        broadcastPopup: isManualCredit,
+        emails: [account.email],
+        novaAccountIds: [account.id],
+      }
     );
 
     res.json({ user: withLegacyId(updated), transaction: withLegacyId(tx), transactionReceipt });
@@ -1798,8 +1927,9 @@ async function adminHandleWithdrawal(req, res, next) {
           novaAccountId: tx.accountId || undefined,
           onChainTxHash: tx.txHash || undefined,
           note: tx.note || 'Withdrawal approved by admin',
+          meta: { popupEligible: false, suppressPopup: true },
         },
-        { admin: true, emails: [tx.accountEmail].filter(Boolean), novaAccountIds: [tx.accountId].filter(Boolean) }
+        { admin: false, broadcastPopup: false, emails: [tx.accountEmail].filter(Boolean), novaAccountIds: [tx.accountId].filter(Boolean) }
       );
     }
     res.json({ withdrawal: withLegacyId(updated), transactionReceipt });
@@ -1856,8 +1986,9 @@ async function adminHandleDeposit(req, res, next) {
           novaAccountId: tx.accountId || undefined,
           onChainTxHash: tx.txHash || undefined,
           note: tx.note || 'Deposit verified and credited by admin',
+          meta: { popupEligible: false, suppressPopup: true },
         },
-        { admin: true, emails: [tx.accountEmail].filter(Boolean), novaAccountIds: [tx.accountId].filter(Boolean) }
+        { admin: false, broadcastPopup: false, emails: [tx.accountEmail].filter(Boolean), novaAccountIds: [tx.accountId].filter(Boolean) }
       );
     }
     const updated = await prisma.novaTransaction.update({ where: { id }, data: { status } });
