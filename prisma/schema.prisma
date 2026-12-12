@@ -514,6 +514,7 @@ model NovaConfig {
   merchantMetamaskWallet   String?
   agentAutoFulfill         Boolean?
   agentName                String?
+  rpcNodeConfig            Json?
   updatedAt                DateTime @updatedAt
 }
 
@@ -698,4 +699,47 @@ model AgentActivityLog {
   orderNumber String?
   meta        Json?
   createdAt   DateTime @default(now())
+}
+
+model PlatformResourceItem {
+  id            String    @id @default(auto()) @map("_id") @db.ObjectId
+  name          String
+  platform      String    // NexVora | Admin Panel | Rider Portal | Customer Web | Backend / Infra | Team / Product
+  category      String    // hosting | database | domain | rpc_node | api_quota | payment | product | team | service
+  billingType   String    @default("free") // free | paid | freemium | trial
+  costAmount    Float     @default(0)
+  costCurrency  String    @default("USD") // USD | PKR
+  billingCycle  String    @default("monthly") // monthly | yearly | one_time | usage | none
+  startedAt     DateTime  @default(now())
+  expiresAt     DateTime?
+  renewalDate   DateTime?
+  usageCurrent  Float?
+  usageLimit    Float?
+  usageUnit     String?
+  status        String    @default("active") // active | expiring_soon | expired | paused | warning
+  health        String    @default("healthy") // healthy | degraded | down | unknown
+  actionLabel   String?
+  actionUrl     String?
+  internalRoute String?
+  owner         String?
+  notes         String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+}
+
+model PlatformBacklogTask {
+  id               String    @id @default(auto()) @map("_id") @db.ObjectId
+  title            String
+  platform         String    // NexVora | Admin Panel | Rider Portal | Customer Web | Backend / Infra | Team / Product
+  category         String    @default("feature") // feature | integration | infra | billing | security | product
+  priority         String    @default("medium") // low | medium | high | critical
+  status           String    @default("todo") // todo | in_progress | blocked | done
+  assignee         String?
+  dueDate          DateTime?
+  linkedResourceId String?
+  internalRoute    String?
+  externalUrl      String?
+  notes            String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 }
