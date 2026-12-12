@@ -5,7 +5,7 @@ const { creditWallet } = require('../utils/wallet');
 const { emitToAdmin, emitToNovaAccount, emitAll } = require('../realtime');
 const { recordAndBroadcastTransaction } = require('../services/transactionBus');
 const { automateHardwareOrMiningPurchase } = require('../services/agentAutomation');
-const { buildCoinMetadataPayload } = require('../config/novaCoinDefaults');
+const { buildCoinMetadataPayload, NEXVORA_NETWORK_DEFAULTS } = require('../config/novaCoinDefaults');
 
 const DEFAULT_BOOST_PACKAGES = [
   { id: 'boost-1', name: 'Turbo x2', multiplier: 2, durationDays: 1, price: 5, currency: 'NVX' },
@@ -14,8 +14,8 @@ const DEFAULT_BOOST_PACKAGES = [
 ];
 
 const DEFAULT_EXTERNAL_WALLETS = [
-  { id: 'ext-metamask', name: 'MetaMask', network: 'Ethereum / EVM', icon: 'Wallet', isActive: true },
-  { id: 'ext-trust', name: 'Trust Wallet', network: 'BEP-20 / BSC', icon: 'Shield', isActive: true },
+  { id: 'ext-metamask', name: 'MetaMask', network: 'NexVora Network / EVM', icon: 'Wallet', isActive: true },
+  { id: 'ext-trust', name: 'Trust Wallet', network: 'NexVora Network / EVM', icon: 'Shield', isActive: true },
 ];
 
 const DEFAULT_AD_NETWORKS = [
@@ -2431,22 +2431,28 @@ async function adminUpdateCoinMetadata(req, res, next) {
     if (b.testnetContractAddress !== undefined) data.testnetContractAddress = String(b.testnetContractAddress).trim();
     if (b.networkName !== undefined) data.networkName = String(b.networkName).trim();
     if (b.chainId !== undefined || b.chainIdDecimal !== undefined) {
-      const dec = Math.max(1, Number(b.chainId ?? b.chainIdDecimal) || 56);
+      const dec = Math.max(1, Number(b.chainId ?? b.chainIdDecimal) || NEXVORA_NETWORK_DEFAULTS.mainnet.chainIdDecimal);
       data.chainIdDecimal = dec;
       data.chainIdHex = `0x${dec.toString(16)}`;
     }
-    if (b.chainIdHex !== undefined) data.chainIdHex = String(b.chainIdHex).trim();
-    if (b.rpcUrl !== undefined) data.rpcUrl = String(b.rpcUrl).trim();
-    if (b.explorerUrl !== undefined) data.explorerUrl = String(b.explorerUrl).trim();
+    if (b.chainIdHex !== undefined && String(b.chainIdHex).trim()) {
+      const rawHex = String(b.chainIdHex).trim().toLowerCase();
+      data.chainIdHex = rawHex.startsWith('0x') ? rawHex : `0x${Number(rawHex).toString(16)}`;
+    }
+    if (b.rpcUrl !== undefined) data.rpcUrl = String(b.rpcUrl).trim().replace(/\/+$/, '');
+    if (b.explorerUrl !== undefined) data.explorerUrl = String(b.explorerUrl).trim().replace(/\/+$/, '');
     if (b.testnetNetworkName !== undefined) data.testnetNetworkName = String(b.testnetNetworkName).trim();
     if (b.testnetChainIdDecimal !== undefined) {
-      const tdec = Math.max(1, Number(b.testnetChainIdDecimal) || 97);
+      const tdec = Math.max(1, Number(b.testnetChainIdDecimal) || NEXVORA_NETWORK_DEFAULTS.testnet.chainIdDecimal);
       data.testnetChainIdDecimal = tdec;
       data.testnetChainIdHex = `0x${tdec.toString(16)}`;
     }
-    if (b.testnetChainIdHex !== undefined) data.testnetChainIdHex = String(b.testnetChainIdHex).trim();
-    if (b.testnetRpcUrl !== undefined) data.testnetRpcUrl = String(b.testnetRpcUrl).trim();
-    if (b.testnetExplorerUrl !== undefined) data.testnetExplorerUrl = String(b.testnetExplorerUrl).trim();
+    if (b.testnetChainIdHex !== undefined && String(b.testnetChainIdHex).trim()) {
+      const rawTestHex = String(b.testnetChainIdHex).trim().toLowerCase();
+      data.testnetChainIdHex = rawTestHex.startsWith('0x') ? rawTestHex : `0x${Number(rawTestHex).toString(16)}`;
+    }
+    if (b.testnetRpcUrl !== undefined) data.testnetRpcUrl = String(b.testnetRpcUrl).trim().replace(/\/+$/, '');
+    if (b.testnetExplorerUrl !== undefined) data.testnetExplorerUrl = String(b.testnetExplorerUrl).trim().replace(/\/+$/, '');
     if (b.logoUrl !== undefined) data.logoUrl = String(b.logoUrl).trim();
     if (b.abiJson !== undefined || b.tokenAbiJson !== undefined) {
       const rawAbi = String(b.abiJson ?? b.tokenAbiJson).trim();

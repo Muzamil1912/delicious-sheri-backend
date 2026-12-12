@@ -1,3 +1,10 @@
+const {
+  NEXVORA_NETWORK_DEFAULTS,
+  parseChainIdDecimal,
+  toHexChainId,
+  buildAddEthereumChainParams,
+} = require('./nexvoraNetwork');
+
 const NEXVORA_TOKEN_ABI = [
   { inputs: [], stateMutability: 'nonpayable', type: 'constructor' },
   { anonymous: false, inputs: [{ indexed: true, internalType: 'address', name: 'owner', type: 'address' }, { indexed: true, internalType: 'address', name: 'spender', type: 'address' }, { indexed: false, internalType: 'uint256', name: 'value', type: 'uint256' }], name: 'Approval', type: 'event' },
@@ -32,25 +39,25 @@ const NEXVORA_TOKEN_ABI = [
 ];
 
 const DEFAULT_COIN_METADATA = {
-  coinName: 'Nova Coin (NexVora)',
-  coinSymbol: 'NVX',
-  tokenDecimals: 18,
-  totalSupply: '1000000000',
-  tokenStandard: 'BEP-20 / ERC-20',
+  coinName: process.env.NVX_TOKEN_NAME || 'Nova Coin (NexVora)',
+  coinSymbol: NEXVORA_NETWORK_DEFAULTS.mainnet.nativeCurrency.symbol,
+  tokenDecimals: NEXVORA_NETWORK_DEFAULTS.mainnet.nativeCurrency.decimals,
+  totalSupply: process.env.NVX_TOTAL_SUPPLY || '1000000000',
+  tokenStandard: process.env.NVX_TOKEN_STANDARD || 'NRC-20 / ERC-20',
   tokenContractAddress: process.env.NVX_CONTRACT_MAINNET || '',
   testnetContractAddress: process.env.NVX_CONTRACT_TESTNET || '',
-  networkName: 'BNB Smart Chain Mainnet',
-  chainIdDecimal: 56,
-  chainIdHex: '0x38',
-  rpcUrl: 'https://bsc-dataseed.bnbchain.org',
-  explorerUrl: 'https://bscscan.com',
-  testnetNetworkName: 'BNB Smart Chain Testnet',
-  testnetChainIdDecimal: 97,
-  testnetChainIdHex: '0x61',
-  testnetRpcUrl: 'https://data-seed-prebsc-1-s1.bnbchain.org:8545',
-  testnetExplorerUrl: 'https://testnet.bscscan.com',
-  logoUrl: 'https://nova-coin-d74c9.web.app/logo.png',
-  websiteUrl: 'https://nova-coin-d74c9.web.app',
+  networkName: NEXVORA_NETWORK_DEFAULTS.mainnet.networkName,
+  chainIdDecimal: NEXVORA_NETWORK_DEFAULTS.mainnet.chainIdDecimal,
+  chainIdHex: NEXVORA_NETWORK_DEFAULTS.mainnet.chainIdHex,
+  rpcUrl: NEXVORA_NETWORK_DEFAULTS.mainnet.rpcUrl,
+  explorerUrl: NEXVORA_NETWORK_DEFAULTS.mainnet.explorerUrl,
+  testnetNetworkName: NEXVORA_NETWORK_DEFAULTS.testnet.networkName,
+  testnetChainIdDecimal: NEXVORA_NETWORK_DEFAULTS.testnet.chainIdDecimal,
+  testnetChainIdHex: NEXVORA_NETWORK_DEFAULTS.testnet.chainIdHex,
+  testnetRpcUrl: NEXVORA_NETWORK_DEFAULTS.testnet.rpcUrl,
+  testnetExplorerUrl: NEXVORA_NETWORK_DEFAULTS.testnet.explorerUrl,
+  logoUrl: process.env.NVX_LOGO_URL || 'https://nova-coin-d74c9.web.app/logo.png',
+  websiteUrl: process.env.NVX_WEBSITE_URL || 'https://nova-coin-d74c9.web.app',
   merchantNexoraWallet: process.env.MERCHANT_NEXORA_WALLET || 'NVX-MERCHANT-VAULT',
   merchantMetamaskWallet: process.env.MERCHANT_METAMASK_WALLET || '',
   agentAutoFulfill: true,
@@ -69,10 +76,50 @@ function buildCoinMetadataPayload(config) {
     parsedAbi = NEXVORA_TOKEN_ABI;
   }
 
+  const symbol = config?.coinSymbol || DEFAULT_COIN_METADATA.coinSymbol;
+  const decimals = Number(config?.tokenDecimals ?? DEFAULT_COIN_METADATA.tokenDecimals);
+
+  const mainnetChainId = parseChainIdDecimal(config?.chainIdDecimal, DEFAULT_COIN_METADATA.chainIdDecimal);
+  const mainnetChainIdHex = config?.chainIdHex
+    ? String(config.chainIdHex).trim().toLowerCase()
+    : toHexChainId(mainnetChainId);
+
+  const testnetChainId = parseChainIdDecimal(config?.testnetChainIdDecimal, DEFAULT_COIN_METADATA.testnetChainIdDecimal);
+  const testnetChainIdHex = config?.testnetChainIdHex
+    ? String(config.testnetChainIdHex).trim().toLowerCase()
+    : toHexChainId(testnetChainId);
+
+  const network = {
+    name: config?.networkName || DEFAULT_COIN_METADATA.networkName,
+    chainId: mainnetChainId,
+    chainIdHex: mainnetChainIdHex,
+    rpcUrl: config?.rpcUrl || DEFAULT_COIN_METADATA.rpcUrl,
+    explorerUrl: config?.explorerUrl || DEFAULT_COIN_METADATA.explorerUrl,
+    nativeCurrency: {
+      name: NEXVORA_NETWORK_DEFAULTS.mainnet.nativeCurrency.name,
+      symbol,
+      decimals,
+    },
+  };
+
+  const testnet = {
+    name: config?.testnetNetworkName || DEFAULT_COIN_METADATA.testnetNetworkName,
+    chainId: testnetChainId,
+    chainIdHex: testnetChainIdHex,
+    rpcUrl: config?.testnetRpcUrl || DEFAULT_COIN_METADATA.testnetRpcUrl,
+    explorerUrl: config?.testnetExplorerUrl || DEFAULT_COIN_METADATA.testnetExplorerUrl,
+    faucetUrl: NEXVORA_NETWORK_DEFAULTS.testnet.faucetUrl,
+    nativeCurrency: {
+      name: NEXVORA_NETWORK_DEFAULTS.testnet.nativeCurrency.name,
+      symbol: `t${symbol}`,
+      decimals,
+    },
+  };
+
   return {
     tokenName: config?.coinName || DEFAULT_COIN_METADATA.coinName,
-    symbol: config?.coinSymbol || DEFAULT_COIN_METADATA.coinSymbol,
-    decimals: Number(config?.tokenDecimals ?? DEFAULT_COIN_METADATA.tokenDecimals),
+    symbol,
+    decimals,
     totalSupply: DEFAULT_COIN_METADATA.totalSupply,
     tokenStandard: config?.tokenStandard || DEFAULT_COIN_METADATA.tokenStandard,
     contractAddress: config?.tokenContractAddress || DEFAULT_COIN_METADATA.tokenContractAddress,
@@ -81,22 +128,13 @@ function buildCoinMetadataPayload(config) {
     websiteUrl: DEFAULT_COIN_METADATA.websiteUrl,
     coinValueUsd: Number(config?.coinValueUsd) || 0.1,
     coinValuePkr: Number(config?.coinValuePkr) || 28,
-    network: {
-      name: config?.networkName || DEFAULT_COIN_METADATA.networkName,
-      chainId: Number(config?.chainIdDecimal ?? DEFAULT_COIN_METADATA.chainIdDecimal),
-      chainIdHex: config?.chainIdHex || DEFAULT_COIN_METADATA.chainIdHex,
-      rpcUrl: config?.rpcUrl || DEFAULT_COIN_METADATA.rpcUrl,
-      explorerUrl: config?.explorerUrl || DEFAULT_COIN_METADATA.explorerUrl,
-      nativeCurrency: { name: 'BNB', symbol: 'BNB', decimals: 18 },
+    network,
+    testnet,
+    metamaskParams: {
+      mainnet: buildAddEthereumChainParams(network),
+      testnet: buildAddEthereumChainParams(testnet),
     },
-    testnet: {
-      name: config?.testnetNetworkName || DEFAULT_COIN_METADATA.testnetNetworkName,
-      chainId: Number(config?.testnetChainIdDecimal ?? DEFAULT_COIN_METADATA.testnetChainIdDecimal),
-      chainIdHex: config?.testnetChainIdHex || DEFAULT_COIN_METADATA.testnetChainIdHex,
-      rpcUrl: config?.testnetRpcUrl || DEFAULT_COIN_METADATA.testnetRpcUrl,
-      explorerUrl: config?.testnetExplorerUrl || DEFAULT_COIN_METADATA.testnetExplorerUrl,
-      nativeCurrency: { name: 'tBNB', symbol: 'tBNB', decimals: 18 },
-    },
+    defaults: NEXVORA_NETWORK_DEFAULTS,
     merchantWallets: {
       nexoraWallet: config?.merchantNexoraWallet || DEFAULT_COIN_METADATA.merchantNexoraWallet,
       metamaskWallet: config?.merchantMetamaskWallet || DEFAULT_COIN_METADATA.merchantMetamaskWallet,
@@ -110,6 +148,7 @@ function buildCoinMetadataPayload(config) {
 
 module.exports = {
   NEXVORA_TOKEN_ABI,
+  NEXVORA_NETWORK_DEFAULTS,
   DEFAULT_COIN_METADATA,
   buildCoinMetadataPayload,
 };

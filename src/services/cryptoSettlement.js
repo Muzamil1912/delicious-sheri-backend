@@ -54,7 +54,7 @@ async function ensureVendorNovaAccount(txOrPrisma, vendor) {
         balance: 0,
         isWalletActive: true,
         attachedWallet: vendor.metamaskWalletAddress
-          ? { type: 'MetaMask', address: vendor.metamaskWalletAddress, network: 'BSC' }
+          ? { type: 'MetaMask', address: vendor.metamaskWalletAddress, network: 'NexVora Network' }
           : null,
         onboardingCompletedVersion: 99,
       },
