@@ -5,6 +5,49 @@ const { buildCoinMetadataPayload } = require('../config/novaCoinDefaults');
 const { automateNewOrder, logAgentActivity } = require('../services/agentAutomation');
 const { settleOrderDeliveryAndVendorCryptoPayouts } = require('../services/cryptoSettlement');
 const { emitToAdmin, emitToPartner, emitAll } = require('../realtime');
+const { getEcosystemState } = require('./auraEcosystem.controller');
+
+function detectMoodAndExpression(text) {
+  const s = String(text || '').toLowerCase();
+  if (/(angry|furious|terrible|worst|scam|hate|stupid|broken|stuck|wtf|annoyed|useless|frustrated)/i.test(s)) {
+    return {
+      mood: 'angry',
+      toneProfile: 'calm-empathetic-resolver',
+      sticker: { key: 'calm-hug', emoji: '🫶', label: 'Calming & Fixing Immediately' },
+      prefix: "I hear your frustration and I'm right on it—let's fix this smoothly for you. ",
+    };
+  }
+  if (/(sad|upset|worried|lost|help me|cry|sorry|confused|scared|stressed|problem|issue|failed)/i.test(s)) {
+    return {
+      mood: 'sad',
+      toneProfile: 'warm-supportive-guide',
+      sticker: { key: 'support-heart', emoji: '💛', label: 'Here to Support You' },
+      prefix: "Don't worry at all—I've got your back and we'll sort this out step by step. ",
+    };
+  }
+  if (/(awesome|amazing|love|thanks|thank you|great|happy|yay|cool|perfect|nice|wow|brilliant)/i.test(s)) {
+    return {
+      mood: 'happy',
+      toneProfile: 'upbeat-celebratory',
+      sticker: { key: 'sparkle-joy', emoji: '✨😄', label: 'Celebrating With You' },
+      prefix: "Love that energy! ",
+    };
+  }
+  if (/(excited|launch|video|3d|cartoon|animate|build|create|magic|super)/i.test(s)) {
+    return {
+      mood: 'excited',
+      toneProfile: 'creative-enthusiast',
+      sticker: { key: 'rocket-create', emoji: '🚀🎨', label: 'Creative Mode Active' },
+      prefix: "Let's build something awesome! ",
+    };
+  }
+  return {
+    mood: 'calm',
+    toneProfile: 'adaptive-friendly',
+    sticker: { key: 'aura-ready', emoji: '🤖🌟', label: 'AURA Ready' },
+    prefix: '',
+  };
+}
 
 function getModuleUrls() {
   return {
@@ -485,18 +528,46 @@ async function chat(req, res, next) {
           : 'Sign in with your Nexora account or MetaMask to view your live wallet balance.');
     }
 
+    const moodMeta = detectMoodAndExpression(prompt);
+    const { ecosystem } = await getEcosystemState().catch(() => ({ ecosystem: { model: { version: '2.4.0' } } }));
+
+    // 4b. Aura Ecosystem intents: Creative Studio, Aura Hub, Web Agent, Desktop Control, Support, Transactions
+    if (!reply && /(creative|photo edit|image edit|video|cartoon|3d|animation|blender)/i.test(lower)) {
+      if (ctx.role === 'admin') {
+        uiActions.push({ type: 'navigate', module: 'admin', path: '/creative-studio', label: 'Creative AI Studio' });
+      }
+      reply =
+        `${moodMeta.prefix}Opening **Creative AI Studio** — you can enhance photos/product images, compose 3D animations or long-form 60-90 minute videos with custom camera angles, synced dialogue, and brand logos, or connect Blender/FFmpeg/ComfyUI.`;
+    } else if (!reply && /(optimize ai|train model|usb|portable|migrate|cloud server|desktop control|mouse|web agent|connect.*site)/i.test(lower)) {
+      if (ctx.role === 'admin') {
+        uiActions.push({ type: 'navigate', module: 'admin', path: '/aura-hub', label: 'Aura AI Hub' });
+      }
+      reply =
+        `${moodMeta.prefix}Opening **Aura AI Ecosystem Hub** (Model **v${ecosystem?.model?.version || '2.4.0'}**) — manage One-Click AI Optimization, Multi-Site Web Agent plans, Desktop Control Companion, USB Portable export, and Cloud Migration.`;
+    } else if (!reply && /(stuck|pending|failed).*(tx|transaction|transfer|payment|coin|nvx|metamask)/i.test(lower)) {
+      uiActions.push({ type: 'navigate', module: currentModule === 'admin' ? 'admin' : currentModule, path: '/transactions', label: 'Transaction Diagnostics' });
+      reply =
+        `${moodMeta.prefix}I opened **Transaction History & Diagnostics**. Click any pending or failed transaction to see whether it is waiting on **Wallet / MetaMask**, **Network / RPC Routing**, or **Admin Panel Approval**, plus copy a shareable receipt link.`;
+    }
+
     // 6. Default helpful response summarizing live ecosystem state
     if (!reply) {
       reply =
-        `I'm **${telemetry.agentName}**, your global coordinator across **Customer Web**, **Rider Portal**, **Admin Panel**, and **NexVora**.\n` +
+        `${moodMeta.prefix}I'm **${telemetry.agentName}** (v${ecosystem?.model?.version || '2.4.0'}), your adaptive AI coordinator across **Customer Web**, **Rider Portal**, **Admin Panel**, and **NexVora**.\n` +
         `Live status: **${telemetry.activeOrderCount} active orders**, **Rs ${telemetry.dailySalesPkr.toLocaleString()} today**, **${telemetry.onlineRidersCount} online riders**.\n` +
-        `Try: *"daily sales"*, *"move to the sidebar"*, *"go to Admin Panel"*, *"open Nova Coin config"*, *"export sales report"*, or *"open Rider Module"*.`;
+        `Try: *"daily sales"*, *"open Creative Studio"*, *"open Aura Hub"*, *"check stuck transaction"*, *"connect to website"*, or *"move to the sidebar"*.`;
+    } else if (moodMeta.prefix && !reply.startsWith(moodMeta.prefix)) {
+      reply = `${moodMeta.prefix}${reply}`;
     }
 
-    emitAll('agent:reply', { sessionId, role: ctx.role, summary: reply.slice(0, 120) });
+    emitAll('agent:reply', { sessionId, role: ctx.role, mood: moodMeta.mood, summary: reply.slice(0, 120) });
 
     res.json({
       agentName: telemetry.agentName,
+      modelVersion: ecosystem?.model?.version || '2.4.0',
+      mood: moodMeta.mood,
+      toneProfile: moodMeta.toneProfile,
+      sticker: moodMeta.sticker,
       reply,
       uiActions,
       executedAction,

@@ -52,8 +52,121 @@ async function resolveOptionalIdentity(req) {
   return identity;
 }
 
-function filterRows(rows, { search, category, currency, status, module: mod }) {
+function classifyBucket(row) {
+  const cat = String(row?.category || '').toLowerCase();
+  const title = String(row?.title || '').toLowerCase();
+  const note = String(row?.note || '').toLowerCase();
+  const isBonus =
+    /bonus|reward|mining|ad_reward|ad_bonus|referral|airdrop|survey|streak|faucet|daily_reward|cashback/.test(cat) ||
+    /bonus|mining reward|ad mining|referral reward|daily reward|airdrop|cloud mining/.test(`${title} ${note}`);
+  return isBonus ? 'bonus' : 'main';
+}
+
+function buildDiagnostics(row) {
+  const status = String(row?.status || 'completed').toLowerCase();
+  const method = String(row?.paymentMethod || row?.walletType || '').toLowerCase();
+  const isCrypto = method.includes('metamask') || method.includes('nvx') || method.includes('nexora') || String(row?.currency || '').toUpperCase() === 'NVX';
+  const ageMin = row?.timestamp ? Math.max(0, Math.round((Date.now() - new Date(row.timestamp).getTime()) / 60000)) : 0;
+
+  if (status === 'completed' || status === 'approved' || status === 'paid') {
+    return {
+      stage: 'Confirmed & Settled',
+      responsibleArea: 'Completed',
+      severity: 'ok',
+      plainReason: 'Transaction completed smoothly with no issues.',
+      recommendedAction: 'You can copy the shareable receipt link or preview the receipt image anytime.',
+      steps: [
+        { label: 'Initiated', state: 'done' },
+        { label: isCrypto ? 'Wallet / RPC Verified' : 'Payment Verified', state: 'done' },
+        { label: 'Platform Routing', state: 'done' },
+        { label: 'Settled', state: 'done' },
+      ],
+    };
+  }
+
+  if (status === 'failed' || status === 'rejected' || status === 'cancelled') {
+    const isWalletIssue = isCrypto && !row?.onChainTxHash;
+    const isAdminReject = status === 'rejected' || String(row?.category || '').includes('payout');
+    return {
+      stage: isAdminReject ? 'Declined during Admin Review' : isWalletIssue ? 'Stopped at Wallet Signature' : 'Failed during Network / Gateway Routing',
+      responsibleArea: isAdminReject ? 'Admin Panel Approval' : isWalletIssue ? 'Wallet / MetaMask' : 'Website / Network Routing',
+      severity: 'error',
+      plainReason: isAdminReject
+        ? 'An administrator declined or cancelled this payout/request. Check the transaction note or contact Support.'
+        : isWalletIssue
+        ? 'MetaMask or wallet signing did not complete (cancelled, wrong Chain ID 74890, or insufficient balance/gas).'
+        : 'The payment gateway or RPC node did not confirm this transaction in time.',
+      recommendedAction: isWalletIssue
+        ? 'Open MetaMask, switch to NexVora Network (Chain ID 74890), verify balance, and retry.'
+        : isAdminReject
+        ? 'Open Help & Support with your TxRef to request a review.'
+        : 'Check RPC Node status or retry from your wallet/checkout page.',
+      steps: [
+        { label: 'Initiated', state: 'done' },
+        { label: isCrypto ? 'Wallet / RPC' : 'Payment Gateway', state: isWalletIssue ? 'failed' : 'done' },
+        { label: 'Routing / Review', state: isAdminReject ? 'failed' : isWalletIssue ? 'pending' : 'failed' },
+        { label: 'Settled', state: 'pending' },
+      ],
+    };
+  }
+
+  // pending / processing / stuck
+  const isPayoutOrAdmin = String(row?.category || '').includes('payout') || String(row?.category || '').includes('withdraw');
+  const isStuck = ageMin >= 15;
+  const responsibleArea = isPayoutOrAdmin
+    ? 'Admin Panel Approval'
+    : isCrypto && !row?.onChainTxHash
+    ? 'Wallet / MetaMask'
+    : isCrypto
+    ? 'Network / RPC Routing'
+    : 'Website / Checkout Confirmation';
+
+  return {
+    stage: isStuck ? `Delayed (${ageMin}m) — Waiting on ${responsibleArea}` : `In Progress — ${responsibleArea}`,
+    responsibleArea,
+    severity: isStuck ? 'warning' : 'pending',
+    plainReason: isPayoutOrAdmin
+      ? 'Your withdrawal or payout is queued for Admin Panel approval before funds are released.'
+      : isCrypto && !row?.onChainTxHash
+      ? 'Waiting for your wallet (MetaMask / Nexora) to sign and broadcast the transfer.'
+      : isCrypto
+      ? 'Broadcast submitted—waiting for the NexVora RPC node to confirm the block.'
+      : 'Waiting for payment confirmation from the store checkout or payment partner.',
+    recommendedAction: isPayoutOrAdmin
+      ? 'Admin can approve this immediately from Admin Panel -> Payouts or Transactions.'
+      : isCrypto
+      ? 'Verify MetaMask is on NexVora Network (Chain ID 74890) and that the RPC node is online.'
+      : 'Refresh in a minute or message Support with this TxRef if payment was already deducted.',
+    steps: [
+      { label: 'Initiated', state: 'done' },
+      { label: isCrypto ? 'Wallet / RPC' : 'Payment Check', state: isCrypto && !row?.onChainTxHash ? 'active' : 'done' },
+      { label: isPayoutOrAdmin ? 'Admin Approval' : 'Network Routing', state: isPayoutOrAdmin || (isCrypto && row?.onChainTxHash) ? 'active' : 'pending' },
+      { label: 'Settled', state: 'pending' },
+    ],
+  };
+}
+
+function enrichRow(row) {
+  const bucket = classifyBucket(row);
+  const receiptImageUrl =
+    row?.receiptImageUrl ||
+    row?.meta?.receiptImageUrl ||
+    row?.meta?.productImage ||
+    row?.meta?.photoUrl ||
+    'https://nova-coin-d74c9.web.app/logo.png';
+  return {
+    ...row,
+    bucket,
+    isBonus: bucket === 'bonus',
+    receiptImageUrl,
+    sharePath: `/transactions?tx=${encodeURIComponent(row.txRef || row.id || '')}`,
+    diagnostics: buildDiagnostics(row),
+  };
+}
+
+function filterRows(rows, { search, category, currency, status, module: mod, bucket }) {
   return rows.filter((r) => {
+    if (bucket && bucket !== 'all' && r.bucket !== bucket) return false;
     if (category && category !== 'all' && r.category !== category) return false;
     if (currency && currency !== 'all' && String(r.currency || '').toUpperCase() !== String(currency).toUpperCase()) return false;
     if (status && status !== 'all' && r.status !== status) return false;
@@ -82,7 +195,7 @@ function filterRows(rows, { search, category, currency, status, module: mod }) {
 
 async function listAdminTransactions(req, res, next) {
   try {
-    const { search = '', category = 'all', currency = 'all', status = 'all', module: mod = 'all', limit = 250 } = req.query;
+    const { search = '', category = 'all', currency = 'all', status = 'all', module: mod = 'all', bucket = 'all', limit = 250 } = req.query;
     const cap = Math.min(500, Math.max(20, Number(limit) || 250));
 
     const [platformRows, novaRows, recentOrders] = await Promise.all([
@@ -180,10 +293,16 @@ async function listAdminTransactions(req, res, next) {
     }
 
     combined.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-    const filtered = filterRows(combined, { search, category, currency, status, module: mod });
+    const enriched = combined.map(enrichRow);
+    const filtered = filterRows(enriched, { search, category, currency, status, module: mod, bucket });
 
     res.json({
       total: filtered.length,
+      counts: {
+        main: enriched.filter((r) => r.bucket === 'main').length,
+        bonus: enriched.filter((r) => r.bucket === 'bonus').length,
+        pendingOrFailed: enriched.filter((r) => ['pending', 'failed', 'rejected', 'processing'].includes(String(r.status || '').toLowerCase())).length,
+      },
       transactions: filtered.slice(0, cap),
     });
   } catch (err) {
@@ -194,7 +313,7 @@ async function listAdminTransactions(req, res, next) {
 async function listMyTransactions(req, res, next) {
   try {
     const iden = await resolveOptionalIdentity(req);
-    const { search = '', category = 'all', currency = 'all', status = 'all', orderNumber = '', txRef = '', popupOnly = '', limit = 150 } = req.query;
+    const { search = '', category = 'all', currency = 'all', status = 'all', bucket = 'all', orderNumber = '', txRef = '', popupOnly = '', limit = 150 } = req.query;
     // Detect both explicit ?popupOnly=1 AND legacy Nexvora modal polling (?limit=5 with no search/currency/category filters)
     const isLegacyModalPoll =
       String(req.query.limit || '') === '5' &&
@@ -295,12 +414,87 @@ async function listMyTransactions(req, res, next) {
     }
 
     list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-    let filtered = filterRows(list, { search, category, currency, status, module: 'all' });
+    const enriched = list.map(enrichRow);
+    let filtered = filterRows(enriched, { search, category, currency, status, module: 'all', bucket });
     if (onlyPopupEligible) {
       filtered = filtered.filter((r) => r.popupEligible === true);
     }
 
-    res.json({ total: filtered.length, transactions: filtered });
+    res.json({
+      total: filtered.length,
+      counts: {
+        main: enriched.filter((r) => r.bucket === 'main').length,
+        bonus: enriched.filter((r) => r.bucket === 'bonus').length,
+        pendingOrFailed: enriched.filter((r) => ['pending', 'failed', 'rejected', 'processing'].includes(String(r.status || '').toLowerCase())).length,
+      },
+      transactions: filtered,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getPublicReceipt(req, res, next) {
+  try {
+    const ref = String(req.params.txRef || '').trim();
+    if (!ref) return res.status(400).json({ error: 'Transaction reference is required.' });
+
+    const [pRow, nRow, oRow] = await Promise.all([
+      prisma.platformTransaction.findFirst({ where: { OR: [{ txRef: ref }, { onChainTxHash: ref }, { orderNumber: ref }] } }).catch(() => null),
+      prisma.novaTransaction.findFirst({ where: { txHash: ref } }).catch(() => null),
+      prisma.order.findFirst({
+        where: { OR: [{ orderNumber: ref.replace(/^ORD-/i, '') }, { paymentRef: ref }] },
+        include: { items: { include: { product: { select: { name: true, imageUrl: true } } } } },
+      }).catch(() => null),
+    ]);
+
+    let receipt = null;
+    if (pRow) {
+      receipt = formatReceipt(pRow);
+      if (oRow?.items?.[0]?.product?.imageUrl) {
+        receipt.receiptImageUrl = oRow.items[0].product.imageUrl;
+      }
+    } else if (nRow) {
+      receipt = {
+        id: nRow.id,
+        txRef: nRow.txHash || `NOVA-${nRow.id}`,
+        category: nRow.type || 'coin_transfer',
+        module: 'nexvora',
+        title: nRow.note || `NexVora ${nRow.type}`,
+        amount: Number(nRow.amount || 0),
+        currency: nRow.currency || 'NVX',
+        status: nRow.status || 'completed',
+        paymentMethod: 'nexora',
+        sourceWallet: nRow.source || null,
+        destinationWallet: nRow.destination || null,
+        onChainTxHash: nRow.txHash || null,
+        note: nRow.note || null,
+        timestamp: new Date(nRow.createdAt).toISOString(),
+      };
+    } else if (oRow) {
+      receipt = {
+        id: oRow.id,
+        txRef: oRow.paymentRef || `ORD-${oRow.orderNumber}`,
+        category: 'order_payment',
+        module: 'customer',
+        title: `Order ${oRow.orderNumber}`,
+        amount: Number(oRow.total || 0),
+        currency: 'PKR',
+        status: oRow.paymentStatus === 'paid' ? 'completed' : oRow.paymentStatus || 'pending',
+        paymentMethod: oRow.paymentMethod,
+        orderNumber: oRow.orderNumber,
+        receiptImageUrl: oRow.items?.[0]?.product?.imageUrl || '',
+        note: `Order ${oRow.orderNumber} (${oRow.orderStatus})`,
+        timestamp: new Date(oRow.createdAt).toISOString(),
+      };
+    }
+
+    if (!receipt) {
+      return res.status(404).json({ error: 'We could not find a transaction receipt matching that link.' });
+    }
+
+    const enriched = enrichRow(receipt);
+    res.json({ ok: true, receipt: enriched });
   } catch (err) {
     next(err);
   }
@@ -309,4 +503,5 @@ async function listMyTransactions(req, res, next) {
 module.exports = {
   listAdminTransactions,
   listMyTransactions,
+  getPublicReceipt,
 };

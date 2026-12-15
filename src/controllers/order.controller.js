@@ -413,6 +413,32 @@ async function createOrder(req, res, next) {
       }
     }
 
+    // Real-time Admin Order Alert with buyer identity, product summary, and photo
+    try {
+      const firstProductId = order.items?.[0]?.productId;
+      const firstProduct = firstProductId
+        ? await prisma.product.findUnique({ where: { id: firstProductId }, select: { name: true, imageUrl: true } }).catch(() => null)
+        : null;
+      emitToAdmin('admin:order-alert', {
+        id: order.id,
+        orderNumber: order.orderNumber,
+        customerName: order.guestName || req.user?.name || order.guestEmail || 'Customer',
+        customerEmail: order.guestEmail || req.user?.email || '',
+        productName: firstProduct?.name || `${order.items?.length || 1} item(s)`,
+        itemCount: (order.items || []).reduce((s, i) => s + Number(i.quantity || 1), 0) || 1,
+        photoUrl: firstProduct?.imageUrl || '',
+        total: Number(order.total || 0),
+        currency: isCoinPay ? 'NVX / PKR' : 'PKR',
+        paidNvx: coinRouteMeta?.requiredNvx || null,
+        paymentMethod: order.paymentMethod,
+        channel: isCoinPay ? 'nexvora-nvx' : 'customer-web',
+        status: finalOrder.orderStatus || 'received',
+        createdAt: order.createdAt || new Date().toISOString(),
+      });
+    } catch {
+      // non-blocking alert
+    }
+
     res.status(201).json({ order: finalOrder, transactionReceipt });
   } catch (err) {
     if (err.name === 'ZodError') return res.status(400).json({ error: err.errors[0].message });

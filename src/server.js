@@ -35,6 +35,7 @@ const agentRoutes = require('./routes/agent.routes');
 const partnerRoutes = require('./routes/partner.routes');
 const transactionRoutes = require('./routes/transaction.routes');
 const platformOpsRoutes = require('./routes/platformOps.routes');
+const auraEcosystemRoutes = require('./routes/auraEcosystem.routes');
 
 const { errorHandler, notFound } = require('./middleware/error.middleware');
 const { getAllowedOrigins, initRealtime } = require('./realtime');
@@ -53,12 +54,12 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json({ limit: '25mb' }));
+app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '100mb' }));
 app.use(cookieParser());
 app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
 
-const generalLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 3000 });
-const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 100000 });
+const generalLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: Number(process.env.RATE_LIMIT_MAX || 50000) });
+const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: Number(process.env.AUTH_RATE_LIMIT_MAX || 250000) });
 app.use(generalLimiter);
 
 app.get('/', (req, res) => {
@@ -99,6 +100,7 @@ app.use('/api/agent', agentRoutes);
 app.use('/api/partners', authLimiter, partnerRoutes);
 app.use('/api/transactions', transactionRoutes);
 app.use('/api/admin/ops', authLimiter, platformOpsRoutes);
+app.use('/api/aura-ecosystem', authLimiter, auraEcosystemRoutes);
 
 app.use(notFound);
 app.use(errorHandler);
