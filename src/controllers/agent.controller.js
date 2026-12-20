@@ -6,6 +6,8 @@ const { automateNewOrder, logAgentActivity } = require('../services/agentAutomat
 const { settleOrderDeliveryAndVendorCryptoPayouts } = require('../services/cryptoSettlement');
 const { emitToAdmin, emitToPartner, emitAll } = require('../realtime');
 const { getEcosystemState } = require('./auraEcosystem.controller');
+const { sendWhatsAppMessage, loadWhatsAppState } = require('../services/whatsappBridge');
+const { analyzeProductDescriptor, enqueueJob } = require('../services/auraJobQueue');
 
 function detectMoodAndExpression(text) {
   const s = String(text || '').toLowerCase();
@@ -530,9 +532,76 @@ async function chat(req, res, next) {
 
     const moodMeta = detectMoodAndExpression(prompt);
     const { ecosystem } = await getEcosystemState().catch(() => ({ ecosystem: { model: { version: '2.4.0' } } }));
+    const attachment = req.body?.attachment && typeof req.body.attachment === 'object' ? req.body.attachment : null;
+
+    // 4a. Direct WhatsApp Admin Messaging / Follow-up Intent
+    if (!reply && /(whatsapp|wa\.me|notify admin|message admin|follow.?up.*whatsapp|whatsapp.*follow.?up)/i.test(lower)) {
+      const { wa } = await loadWhatsAppState().catch(() => ({ wa: {} }));
+      const isFollowUp = /follow.?up|remind|schedule|later|minute/i.test(lower);
+      const minsMatch = lower.match(/(\d+)\s*(min|minute)/i);
+      const delayMin = minsMatch ? Math.max(1, Number(minsMatch[1])) : Number(wa.followUpMinutes || 15);
+      const msgBody = `🤖 Aura AI (${ctx.role}): ${prompt}\n📊 Live Snapshot: ${telemetry.activeOrderCount} active orders · Rs ${telemetry.dailySalesPkr.toLocaleString()} today.`;
+      if (isFollowUp) {
+        const job = await enqueueJob({
+          type: 'whatsapp_followup',
+          title: `Aura WhatsApp Follow-Up (${delayMin}m)`,
+          payload: { to: wa.adminPhone || '', message: msgBody },
+          createdBy: ctx.role,
+          runAfterSeconds: delayMin * 60,
+          notifyWhatsApp: false,
+        });
+        executedAction = { type: 'whatsapp_followup', jobId: job.id };
+        reply = `${moodMeta.prefix}Scheduled an automated **WhatsApp Admin follow-up** in **${delayMin} minute(s)** via the Continuous Online Queue (Job \`${job.id}\`).`;
+      } else {
+        const waLog = await sendWhatsAppMessage({
+          to: wa.adminPhone || '',
+          message: msgBody,
+          category: 'aura_chat_direct',
+        });
+        executedAction = { type: 'whatsapp_sent', deliveryStatus: waLog.deliveryStatus, waLink: waLog.waLink };
+        reply = `${moodMeta.prefix}Dispatched your **WhatsApp notification** to Admin (**${waLog.deliveryStatus}**). Direct chat link ready if you also want to open WhatsApp Web/App.`;
+      }
+    }
+
+    // 4a-2. Multimodal Attachment / Product Studio Auto-Detection from Chat
+    if (!reply && attachment) {
+      const isImage = String(attachment.mimeType || '').startsWith('image/') || attachment.sourceType === 'camera' || attachment.sourceType === 'screen';
+      if (isImage) {
+        const analysis = analyzeProductDescriptor({
+          title: attachment.name || prompt,
+          sourceType: attachment.sourceType || 'upload',
+          colors: attachment.colors || [],
+          dimensions: attachment.dimensions || {},
+          stylePreset: /anime|cartoon|manga|ghibli|cyberpunk/i.test(lower) ? 'anime-cel' : 'luxury-studio',
+          notes: prompt,
+        });
+        const job = await enqueueJob({
+          type: 'product_studio_pipeline',
+          title: `Auto Product Studio: ${analysis.detectedProductName}`,
+          payload: {
+            title: analysis.detectedProductName,
+            category: analysis.inferredCategory,
+            sourceType: attachment.sourceType || 'upload',
+            colors: analysis.dominantPalette,
+            stylePreset: /anime|cartoon|manga/i.test(lower) ? 'anime-cel' : 'luxury-studio',
+            notes: prompt,
+          },
+          createdBy: ctx.role,
+          notifyWhatsApp: true,
+        });
+        executedAction = { type: 'product_studio_auto', jobId: job.id, analysis };
+        reply =
+          `${moodMeta.prefix}Detected **${analysis.detectedProductName}** (${analysis.inferredCategory}) from your ${attachment.sourceType || 'upload'}!\n` +
+          `• Generated **Studio Clean**, **Luxury Gold**, and **Anime Stylized** variants\n` +
+          `• Prepared commercial voiceover script & queued background job \`${job.id}\` (auto-notifies Admin on WhatsApp).`;
+      } else {
+        reply =
+          `${moodMeta.prefix}Received document/asset **${attachment.name || 'file'}** (${attachment.mimeType || 'asset'}). I've attached it to your Aura session context and can summarize, automate tasks, or notify Admin on WhatsApp.`;
+      }
+    }
 
     // 4b. Aura Ecosystem intents: Creative Studio, Aura Hub, Web Agent, Desktop Control, Support, Transactions
-    if (!reply && /(creative|photo edit|image edit|video|cartoon|3d|animation|blender)/i.test(lower)) {
+    if (!reply && /(creative|photo edit|image edit|video|cartoon|anime|3d|animation|blender)/i.test(lower)) {
       if (ctx.role === 'admin') {
         uiActions.push({ type: 'navigate', module: 'admin', path: '/creative-studio', label: 'Creative AI Studio' });
       }

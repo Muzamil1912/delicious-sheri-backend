@@ -1,6 +1,14 @@
 const crypto = require('crypto');
 const prisma = require('../utils/db');
 const { emitToAdmin, emitAll } = require('../realtime');
+const {
+  readQueueStore,
+  writeQueueStore,
+  analyzeProductDescriptor,
+  enqueueJob,
+  updateJobById,
+} = require('../services/auraJobQueue');
+const { loadWhatsAppState, maskConfigForClient } = require('../services/whatsappBridge');
 
 const DEFAULT_ECOSYSTEM = {
   scaling: {
@@ -507,7 +515,7 @@ async function getDesktopQueue(req, res, next) {
 // Admin full overview
 async function getAdminOverview(req, res, next) {
   try {
-    const [{ ecosystem }, resources, recentOrders, supportOpenCount, activityCount] = await Promise.all([
+    const [{ ecosystem }, resources, recentOrders, supportOpenCount, activityCount, queueState, waState] = await Promise.all([
       getEcosystemState(),
       prisma.platformResource ? prisma.platformResource.findMany({ orderBy: { createdAt: 'desc' } }).catch(() => []) : Promise.resolve([]),
       prisma.order.findMany({
@@ -517,6 +525,8 @@ async function getAdminOverview(req, res, next) {
       }).catch(() => []),
       prisma.supportThread.count({ where: { status: 'open' } }).catch(() => 0),
       prisma.agentActivityLog.count().catch(() => 0),
+      readQueueStore(),
+      loadWhatsAppState(),
     ]);
 
     const orderAlerts = recentOrders.map((o) => {
@@ -549,6 +559,14 @@ async function getAdminOverview(req, res, next) {
         totalInstances: ecosystem.instances.length,
       },
       orderAlerts,
+      automationQueue: {
+        jobs: queueState.queue,
+        config: queueState.queueConfig,
+      },
+      whatsapp: {
+        config: maskConfigForClient(waState.wa),
+        logs: waState.logs.slice(0, 30),
+      },
     });
   } catch (err) {
     next(err);
@@ -893,6 +911,124 @@ async function triggerTestOrderAlert(req, res, next) {
   }
 }
 
+// Automated Product Studio analysis + optional continuous queue enqueue
+async function analyzeProductAndQueue(req, res, next) {
+  try {
+    const body = req.body || {};
+    const analysis = analyzeProductDescriptor({
+      title: body.title || body.filename || '',
+      category: body.category || '',
+      sourceType: body.sourceType || 'camera',
+      colors: body.colors || [],
+      dimensions: body.dimensions || {},
+      stylePreset: body.stylePreset || 'luxury-studio',
+      notes: body.notes || '',
+    });
+
+    let job = null;
+    if (body.autoQueue !== false) {
+      job = await enqueueJob({
+        type: 'product_studio_pipeline',
+        title: `Product Studio: ${analysis.detectedProductName}`,
+        payload: {
+          title: analysis.detectedProductName,
+          category: analysis.inferredCategory,
+          sourceType: body.sourceType || 'camera',
+          colors: analysis.dominantPalette,
+          dimensions: body.dimensions || {},
+          stylePreset: body.stylePreset || 'luxury-studio',
+          notes: body.notes || '',
+          hasPreviewImage: Boolean(body.previewAttached),
+        },
+        createdBy: body.module || 'admin',
+        recurringMinutes: Math.max(0, Number(body.recurringMinutes) || 0),
+        notifyWhatsApp: body.notifyWhatsApp !== false,
+      });
+    }
+
+    res.status(201).json({
+      ok: true,
+      analysis,
+      job,
+      message: `Detected "${analysis.detectedProductName}" (${analysis.inferredCategory}). Generated styled studio/anime variants, voiceover script, and queued continuous online processing.`,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listQueueJobs(req, res, next) {
+  try {
+    const { queue, queueConfig } = await readQueueStore();
+    res.json({ ok: true, jobs: queue, config: queueConfig });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function enqueueAutomationTask(req, res, next) {
+  try {
+    const body = req.body || {};
+    const job = await enqueueJob({
+      type: body.type || 'product_studio_pipeline',
+      title: body.title || 'Aura Background Task',
+      payload: body.payload || {},
+      createdBy: body.createdBy || body.module || 'admin',
+      runAfterSeconds: Number(body.runAfterSeconds || 0),
+      recurringMinutes: Number(body.recurringMinutes || 0),
+      notifyWhatsApp: body.notifyWhatsApp !== false,
+    });
+    res.status(201).json({ ok: true, job });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateQueueConfig(req, res, next) {
+  try {
+    const body = req.body || {};
+    const { queue } = await readQueueStore();
+    const patch = {};
+    if (body.continuousMode !== undefined) patch.continuousMode = Boolean(body.continuousMode);
+    if (body.autoRunProductStudio !== undefined) patch.autoRunProductStudio = Boolean(body.autoRunProductStudio);
+    if (body.autoNotifyWhatsApp !== undefined) patch.autoNotifyWhatsApp = Boolean(body.autoNotifyWhatsApp);
+    const updated = await writeQueueStore(queue, patch);
+    res.json({ ok: true, ...updated });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function retryQueueJob(req, res, next) {
+  try {
+    const job = await updateJobById(req.params.id, () => ({
+      status: 'queued',
+      progress: 0,
+      error: null,
+      stage: 'Re-queued manually for immediate execution',
+      runAt: new Date().toISOString(),
+    }));
+    if (!job) return res.status(404).json({ error: 'Queue job not found.' });
+    res.json({ ok: true, job });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function cancelQueueJob(req, res, next) {
+  try {
+    const job = await updateJobById(req.params.id, () => ({
+      status: 'cancelled',
+      stage: 'Cancelled by admin',
+      recurringMinutes: 0,
+    }));
+    if (!job) return res.status(404).json({ error: 'Queue job not found.' });
+    res.json({ ok: true, job });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getEcosystemState,
   saveEcosystemState,
@@ -912,4 +1048,10 @@ module.exports = {
   updateConnector,
   updateAlertSettings,
   triggerTestOrderAlert,
+  analyzeProductAndQueue,
+  listQueueJobs,
+  enqueueAutomationTask,
+  updateQueueConfig,
+  retryQueueJob,
+  cancelQueueJob,
 };

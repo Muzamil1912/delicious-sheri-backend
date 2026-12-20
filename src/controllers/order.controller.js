@@ -16,6 +16,7 @@ const {
   settleOrderDeliveryAndVendorCryptoPayouts,
 } = require('../services/cryptoSettlement');
 const { automateNewOrder } = require('../services/agentAutomation');
+const { loadWhatsAppState, sendWhatsAppMessage } = require('../services/whatsappBridge');
 
 function isValidObjectId(val) {
   return typeof val === 'string' && /^[0-9a-fA-F]{24}$/.test(val.trim());
@@ -435,6 +436,19 @@ async function createOrder(req, res, next) {
         status: finalOrder.orderStatus || 'received',
         createdAt: order.createdAt || new Date().toISOString(),
       });
+
+      // Automatic WhatsApp admin notification when enabled
+      const { wa } = await loadWhatsAppState();
+      if (wa.enabled && wa.autoNotifyOrders) {
+        const waMsg = `🛒 New Order ${order.orderNumber}\nCustomer: ${order.guestName || req.user?.name || order.guestEmail || 'Customer'}\nItem: ${firstProduct?.name || `${order.items?.length || 1} item(s)`}\nTotal: Rs ${Number(order.total || 0).toLocaleString()} (${String(order.paymentMethod || '').toUpperCase()})`;
+        sendWhatsAppMessage({
+          to: wa.adminPhone,
+          message: waMsg,
+          mediaUrl: firstProduct?.imageUrl || '',
+          category: 'new_order',
+          meta: { orderNumber: order.orderNumber },
+        }).catch(() => {});
+      }
     } catch {
       // non-blocking alert
     }

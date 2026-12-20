@@ -36,6 +36,8 @@ const partnerRoutes = require('./routes/partner.routes');
 const transactionRoutes = require('./routes/transaction.routes');
 const platformOpsRoutes = require('./routes/platformOps.routes');
 const auraEcosystemRoutes = require('./routes/auraEcosystem.routes');
+const whatsappRoutes = require('./routes/whatsapp.routes');
+const { startAuraQueueWorker } = require('./services/auraJobQueue');
 
 const { errorHandler, notFound } = require('./middleware/error.middleware');
 const { getAllowedOrigins, initRealtime } = require('./realtime');
@@ -101,6 +103,7 @@ app.use('/api/partners', authLimiter, partnerRoutes);
 app.use('/api/transactions', transactionRoutes);
 app.use('/api/admin/ops', authLimiter, platformOpsRoutes);
 app.use('/api/aura-ecosystem', authLimiter, auraEcosystemRoutes);
+app.use('/api/whatsapp', authLimiter, whatsappRoutes);
 
 app.use(notFound);
 app.use(errorHandler);
@@ -111,6 +114,7 @@ initRealtime(httpServer);
 const PORT = process.env.PORT || 5000;
 httpServer.listen(PORT, () => {
   console.log(`Delicious Sheri API + realtime running on port ${PORT}`);
+  startAuraQueueWorker();
 });
 
 module.exports = app;
