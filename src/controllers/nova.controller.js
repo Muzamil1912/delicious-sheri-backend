@@ -1849,17 +1849,202 @@ async function adminTerminateSession(req, res, next) {
   }
 }
 
+function buildExplorerTxUrl(txHash, config) {
+  const hash = String(txHash || '').trim();
+  if (!hash) return '';
+  const base = String(config?.explorerUrl || DEFAULT_COIN_METADATA.explorerUrl || 'https://explorer.nexvora.network').replace(/\/+$/, '');
+  return `${base}/tx/${encodeURIComponent(hash)}`;
+}
+
+async function quoteTrade(req, res, next) {
+  try {
+    const { direction = 'buy', amount = 0, currency = 'NVX' } = req.body || {};
+    const num = Number(amount);
+    if (!num || Number.isNaN(num) || num <= 0) {
+      return res.status(400).json({ error: 'Enter an amount greater than 0.' });
+    }
+    const config = await getOrCreateNovaConfig();
+    const priceUsd = Math.max(0.0001, Number(config.coinValueUsd) || 0.1);
+    const pricePkr = Math.max(0.01, Number(config.coinValuePkr) || 28);
+    const maxSupply = Number(DEFAULT_COIN_METADATA.totalSupply || 10000000);
+
+    const agg = await prisma.novaAccount.aggregate({ _sum: { balance: true } }).catch(() => ({ _sum: { balance: 0 } }));
+    const circulatingSupply = Number(agg?._sum?.balance || 0);
+    const remainingSupply = Math.max(0, maxSupply - circulatingSupply);
+
+    let nvxAmount = num;
+    if (direction === 'buy' && String(currency).toUpperCase() === 'USD') {
+      nvxAmount = num / priceUsd;
+    } else if (direction === 'buy' && String(currency).toUpperCase() === 'PKR') {
+      nvxAmount = num / pricePkr;
+    }
+
+    const totalUsd = Number((nvxAmount * priceUsd).toFixed(4));
+    const totalPkr = Number((nvxAmount * pricePkr).toFixed(2));
+
+    res.json({
+      ok: true,
+      direction: direction === 'sell' ? 'sell' : 'buy',
+      nvxAmount: Number(nvxAmount.toFixed(6)),
+      priceUsd,
+      pricePkr,
+      totalUsd,
+      totalPkr,
+      maxSupply,
+      circulatingSupply: Number(circulatingSupply.toFixed(4)),
+      remainingSupply: Number(remainingSupply.toFixed(4)),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function executeTrade(req, res, next) {
+  try {
+    const {
+      direction = 'buy',
+      nvxAmount: rawNvx,
+      paymentMethod = 'metamask',
+      walletAddress = '',
+      onChainTxHash = '',
+    } = req.body || {};
+
+    const nvxAmount = Number(rawNvx);
+    if (!nvxAmount || Number.isNaN(nvxAmount) || nvxAmount <= 0) {
+      return res.status(400).json({ error: 'Enter a valid NVX amount greater than 0.' });
+    }
+
+    const config = await getOrCreateNovaConfig();
+    const priceUsd = Math.max(0.0001, Number(config.coinValueUsd) || 0.1);
+    const pricePkr = Math.max(0.01, Number(config.coinValuePkr) || 28);
+    const totalUsd = Number((nvxAmount * priceUsd).toFixed(4));
+    const totalPkr = Number((nvxAmount * pricePkr).toFixed(2));
+    const maxSupply = Number(DEFAULT_COIN_METADATA.totalSupply || 10000000);
+    const account = req.novaAccount;
+
+    if (direction === 'buy') {
+      const agg = await prisma.novaAccount.aggregate({ _sum: { balance: true } }).catch(() => ({ _sum: { balance: 0 } }));
+      const circulating = Number(agg?._sum?.balance || 0);
+      if (circulating + nvxAmount > maxSupply) {
+        return res.status(400).json({ error: `Purchase exceeds remaining supply cap (${maxSupply.toLocaleString()} NVX max supply).` });
+      }
+
+      const cleanHash = String(onChainTxHash || '').trim();
+      const txHash = cleanHash || `BUY-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+      const isCashWalletPay = paymentMethod === 'cash_balance';
+
+      if (isCashWalletPay) {
+        if (Number(account.cashBalance || 0) < totalUsd) {
+          return res.status(400).json({ error: `Insufficient USD cash balance ($${Number(account.cashBalance || 0).toFixed(2)} available, $${totalUsd.toFixed(2)} required).` });
+        }
+        await prisma.novaAccount.update({
+          where: { id: account.id },
+          data: {
+            cashBalance: { decrement: totalUsd },
+            balance: { increment: nvxAmount },
+          },
+        });
+      }
+
+      const status = isCashWalletPay ? 'completed' : 'pending';
+      const tx = await prisma.novaTransaction.create({
+        data: {
+          accountId: account.id,
+          accountEmail: account.email,
+          accountName: account.name,
+          type: isCashWalletPay ? 'buy' : 'deposit',
+          amount: nvxAmount,
+          currency: 'NVX',
+          usdValue: totalUsd,
+          status,
+          source: walletAddress || (isCashWalletPay ? 'USD Cash Balance' : paymentMethod),
+          destination: account.walletAddress,
+          txHash,
+          note: isCashWalletPay
+            ? `Instant Buy ${nvxAmount} NVX at $${priceUsd}/NVX ($${totalUsd} / Rs ${totalPkr})`
+            : `Buy/Deposit ${nvxAmount} NVX via ${paymentMethod} ($${totalUsd} / Rs ${totalPkr}) — awaiting admin verification`,
+        },
+      });
+
+      emitToAdmin('nova:session-updated', { type: 'deposit', accountId: account.id, txHash });
+      return res.status(201).json({
+        ok: true,
+        direction: 'buy',
+        status,
+        transaction: { ...withLegacyId(tx), explorerTxUrl: buildExplorerTxUrl(txHash, config) },
+        message: isCashWalletPay
+          ? `Purchased ${nvxAmount} NVX instantly! Balance synced.`
+          : `Buy order for ${nvxAmount} NVX submitted to Admin Deposit Queue with hash ${txHash}.`,
+      });
+    }
+
+    // Sell NVX
+    if (Number(account.balance || 0) < nvxAmount) {
+      return res.status(400).json({ error: `Insufficient NVX balance (${Number(account.balance || 0).toFixed(4)} NVX available).` });
+    }
+
+    const txHash = String(onChainTxHash || '').trim() || `SELL-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+    const settleToCash = paymentMethod === 'cash_balance';
+
+    await prisma.novaAccount.update({
+      where: { id: account.id },
+      data: {
+        balance: { decrement: nvxAmount },
+        ...(settleToCash ? { cashBalance: { increment: totalUsd } } : {}),
+      },
+    });
+
+    const status = settleToCash ? 'completed' : 'pending';
+    const tx = await prisma.novaTransaction.create({
+      data: {
+        accountId: account.id,
+        accountEmail: account.email,
+        accountName: account.name,
+        type: settleToCash ? 'sell' : 'withdraw',
+        amount: nvxAmount,
+        currency: 'NVX',
+        usdValue: totalUsd,
+        status,
+        source: account.walletAddress,
+        destination: walletAddress || (settleToCash ? 'USD Cash Balance' : 'External Payout'),
+        recipient: walletAddress || undefined,
+        txHash,
+        note: settleToCash
+          ? `Instant Sell ${nvxAmount} NVX at $${priceUsd}/NVX -> +$${totalUsd} USD`
+          : `Sell/Withdraw ${nvxAmount} NVX ($${totalUsd} / Rs ${totalPkr}) to ${walletAddress || 'External Wallet'}`,
+      },
+    });
+
+    emitToAdmin('nova:session-updated', { type: 'withdraw', accountId: account.id, txHash });
+    return res.status(201).json({
+      ok: true,
+      direction: 'sell',
+      status,
+      transaction: { ...withLegacyId(tx), explorerTxUrl: buildExplorerTxUrl(txHash, config) },
+      message: settleToCash
+        ? `Sold ${nvxAmount} NVX for $${totalUsd} USD!`
+        : `Sell/payout request for ${nvxAmount} NVX queued for Admin processing (${txHash}).`,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function adminGetLedger(req, res, next) {
   try {
     const { type, status, search, limit = 150 } = req.query;
     const where = {};
     if (type && type !== 'all') where.type = String(type);
     if (status && status !== 'all') where.status = String(status);
-    let rows = await prisma.novaTransaction.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      take: Math.min(500, Number(limit) || 150),
-    });
+    const [config, rawRows] = await Promise.all([
+      getOrCreateNovaConfig(),
+      prisma.novaTransaction.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        take: Math.min(500, Number(limit) || 150),
+      }),
+    ]);
+    let rows = rawRows;
     if (search) {
       const q = String(search).toLowerCase();
       rows = rows.filter(
@@ -1870,7 +2055,13 @@ async function adminGetLedger(req, res, next) {
           (r.note || '').toLowerCase().includes(q)
       );
     }
-    res.json({ transactions: rows.map(withLegacyId) });
+    res.json({
+      explorerUrl: config.explorerUrl || DEFAULT_COIN_METADATA.explorerUrl,
+      transactions: rows.map((r) => ({
+        ...withLegacyId(r),
+        explorerTxUrl: buildExplorerTxUrl(r.txHash, config),
+      })),
+    });
   } catch (err) {
     next(err);
   }
@@ -1878,14 +2069,19 @@ async function adminGetLedger(req, res, next) {
 
 async function adminListWithdrawals(req, res, next) {
   try {
-    const rows = await prisma.novaTransaction.findMany({
-      where: { type: 'withdraw' },
-      orderBy: { createdAt: 'desc' },
-      take: 100,
-    });
+    const [config, rows] = await Promise.all([
+      getOrCreateNovaConfig(),
+      prisma.novaTransaction.findMany({
+        where: { type: 'withdraw' },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      }),
+    ]);
     res.json({
+      explorerUrl: config.explorerUrl || DEFAULT_COIN_METADATA.explorerUrl,
       withdrawals: rows.map((r) => ({
         ...withLegacyId(r),
+        explorerTxUrl: buildExplorerTxUrl(r.txHash, config),
         user: { name: r.accountName, email: r.accountEmail },
       })),
     });
@@ -1897,22 +2093,35 @@ async function adminListWithdrawals(req, res, next) {
 async function adminHandleWithdrawal(req, res, next) {
   try {
     const id = asId(req.params.id);
-    const { status } = req.body;
+    const { status, txHash: overrideHash } = req.body;
     const tx = await prisma.novaTransaction.findUnique({ where: { id } });
     if (!tx) return res.status(404).json({ error: 'Withdrawal not found.' });
+    if (tx.status !== 'pending') {
+      return res.status(400).json({ error: `This withdrawal was already ${tx.status}.` });
+    }
 
-    const updated = await prisma.novaTransaction.update({ where: { id }, data: { status } });
-    if (status === 'rejected' && tx.status === 'pending' && tx.accountId) {
+    const config = await getOrCreateNovaConfig();
+    const finalHash = String(overrideHash || '').trim() || tx.txHash || `WDR-${tx.id}`;
+
+    const updated = await prisma.novaTransaction.update({
+      where: { id },
+      data: {
+        status,
+        txHash: finalHash,
+        note: status === 'approved' ? `${tx.note || 'Withdrawal'} — Approved by admin` : `${tx.note || 'Withdrawal'} — Rejected & refunded`,
+      },
+    });
+    if (status === 'rejected' && tx.accountId) {
       await prisma.novaAccount.update({
         where: { id: tx.accountId },
         data: { balance: { increment: tx.amount } },
       });
     }
     let transactionReceipt = null;
-    if (status === 'approved' && tx.status === 'pending') {
+    if (status === 'approved') {
       transactionReceipt = await recordAndBroadcastTransaction(
         {
-          txRef: tx.txHash || `WDR-${tx.id}`,
+          txRef: finalHash,
           category: 'withdrawal',
           module: 'admin',
           title: `Withdrawal Approved (${tx.amount} ${tx.currency || 'NVX'})`,
@@ -1925,14 +2134,18 @@ async function adminHandleWithdrawal(req, res, next) {
           destinationWallet: tx.destination || tx.recipient || 'External Wallet',
           userEmail: tx.accountEmail || undefined,
           novaAccountId: tx.accountId || undefined,
-          onChainTxHash: tx.txHash || undefined,
-          note: tx.note || 'Withdrawal approved by admin',
-          meta: { popupEligible: false, suppressPopup: true },
+          onChainTxHash: finalHash,
+          note: updated.note,
+          meta: { popupEligible: false, suppressPopup: true, explorerTxUrl: buildExplorerTxUrl(finalHash, config) },
         },
         { admin: false, broadcastPopup: false, emails: [tx.accountEmail].filter(Boolean), novaAccountIds: [tx.accountId].filter(Boolean) }
       );
     }
-    res.json({ withdrawal: withLegacyId(updated), transactionReceipt });
+    emitToAdmin('nova:session-updated', { type: 'withdrawal', id: updated.id, status });
+    res.json({
+      withdrawal: { ...withLegacyId(updated), explorerTxUrl: buildExplorerTxUrl(finalHash, config) },
+      transactionReceipt,
+    });
   } catch (err) {
     next(err);
   }
@@ -1940,14 +2153,19 @@ async function adminHandleWithdrawal(req, res, next) {
 
 async function adminListDeposits(req, res, next) {
   try {
-    const rows = await prisma.novaTransaction.findMany({
-      where: { type: 'deposit' },
-      orderBy: { createdAt: 'desc' },
-      take: 100,
-    });
+    const [config, rows] = await Promise.all([
+      getOrCreateNovaConfig(),
+      prisma.novaTransaction.findMany({
+        where: { type: 'deposit' },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      }),
+    ]);
     res.json({
+      explorerUrl: config.explorerUrl || DEFAULT_COIN_METADATA.explorerUrl,
       deposits: rows.map((r) => ({
         ...withLegacyId(r),
+        explorerTxUrl: buildExplorerTxUrl(r.txHash, config),
         user: { name: r.accountName, email: r.accountEmail },
       })),
     });
@@ -1959,19 +2177,25 @@ async function adminListDeposits(req, res, next) {
 async function adminHandleDeposit(req, res, next) {
   try {
     const id = asId(req.params.id);
-    const { status } = req.body;
+    const { status, txHash: overrideHash } = req.body;
     const tx = await prisma.novaTransaction.findUnique({ where: { id } });
     if (!tx) return res.status(404).json({ error: 'Deposit not found.' });
+    if (tx.status !== 'pending') {
+      return res.status(400).json({ error: `This deposit was already ${tx.status}.` });
+    }
+
+    const config = await getOrCreateNovaConfig();
+    const finalHash = String(overrideHash || '').trim() || tx.txHash || `DEP-${tx.id}`;
 
     let transactionReceipt = null;
-    if (status === 'approved' && tx.status === 'pending' && tx.accountId) {
+    if (status === 'approved' && tx.accountId) {
       await prisma.novaAccount.update({
         where: { id: tx.accountId },
         data: { balance: { increment: tx.amount } },
       });
       transactionReceipt = await recordAndBroadcastTransaction(
         {
-          txRef: tx.txHash || `DEP-${tx.id}`,
+          txRef: finalHash,
           category: 'deposit',
           module: 'admin',
           title: `Deposit Approved (+${tx.amount} ${tx.currency || 'NVX'})`,
@@ -1984,15 +2208,26 @@ async function adminHandleDeposit(req, res, next) {
           destinationWallet: tx.destination || 'Nexora Wallet',
           userEmail: tx.accountEmail || undefined,
           novaAccountId: tx.accountId || undefined,
-          onChainTxHash: tx.txHash || undefined,
-          note: tx.note || 'Deposit verified and credited by admin',
-          meta: { popupEligible: false, suppressPopup: true },
+          onChainTxHash: finalHash,
+          note: 'Deposit verified and credited to user wallet by admin',
+          meta: { popupEligible: false, suppressPopup: true, explorerTxUrl: buildExplorerTxUrl(finalHash, config) },
         },
         { admin: false, broadcastPopup: false, emails: [tx.accountEmail].filter(Boolean), novaAccountIds: [tx.accountId].filter(Boolean) }
       );
     }
-    const updated = await prisma.novaTransaction.update({ where: { id }, data: { status } });
-    res.json({ deposit: withLegacyId(updated), transactionReceipt });
+    const updated = await prisma.novaTransaction.update({
+      where: { id },
+      data: {
+        status,
+        txHash: finalHash,
+        note: status === 'approved' ? 'Deposit verified and credited to user wallet by admin' : 'Deposit request rejected by admin',
+      },
+    });
+    emitToAdmin('nova:session-updated', { type: 'deposit', id: updated.id, status });
+    res.json({
+      deposit: { ...withLegacyId(updated), explorerTxUrl: buildExplorerTxUrl(finalHash, config) },
+      transactionReceipt,
+    });
   } catch (err) {
     next(err);
   }
@@ -2494,6 +2729,8 @@ module.exports = {
   attachExternalWallet,
   transferFunds,
   depositFunds,
+  quoteTrade,
+  executeTrade,
   getActiveProducts,
   buyProduct,
   getStoreCatalog,

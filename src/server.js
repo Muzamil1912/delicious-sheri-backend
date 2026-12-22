@@ -37,6 +37,7 @@ const transactionRoutes = require('./routes/transaction.routes');
 const platformOpsRoutes = require('./routes/platformOps.routes');
 const auraEcosystemRoutes = require('./routes/auraEcosystem.routes');
 const whatsappRoutes = require('./routes/whatsapp.routes');
+const adsenseRoutes = require('./routes/adsense.routes');
 const { startAuraQueueWorker } = require('./services/auraJobQueue');
 
 const { errorHandler, notFound } = require('./middleware/error.middleware');
@@ -44,7 +45,7 @@ const { getAllowedOrigins, initRealtime } = require('./realtime');
 
 const app = express();
 
-// Render پراکسی کے لیے یہ سیٹنگ لازمی ہے
+// Required behind Render reverse proxy so rate limiting and client IPs work accurately
 app.set('trust proxy', 1);
 
 const allowedOrigins = getAllowedOrigins();
@@ -104,6 +105,7 @@ app.use('/api/transactions', transactionRoutes);
 app.use('/api/admin/ops', authLimiter, platformOpsRoutes);
 app.use('/api/aura-ecosystem', authLimiter, auraEcosystemRoutes);
 app.use('/api/whatsapp', authLimiter, whatsappRoutes);
+app.use('/api/admin/adsense', authLimiter, adsenseRoutes);
 
 app.use(notFound);
 app.use(errorHandler);

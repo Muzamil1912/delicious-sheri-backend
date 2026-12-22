@@ -30,6 +30,8 @@ router.get('/wallet', requireNovaUser, ctrl.getWallet);
 router.post('/wallet/transfer', requireNovaUser, ctrl.transferFunds);
 router.post('/wallet/deposit', requireNovaUser, ctrl.depositFunds);
 router.put('/wallet/attach', requireNovaUser, ctrl.attachExternalWallet);
+router.post('/trade/quote', ctrl.quoteTrade);
+router.post('/trade/execute', requireNovaUser, ctrl.executeTrade);
 
 router.get('/users/shop/products', requireNovaUser, ctrl.getActiveProducts);
 router.post('/users/shop/buy/:id', requireNovaUser, ctrl.buyProduct);

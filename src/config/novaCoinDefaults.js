@@ -42,7 +42,7 @@ const DEFAULT_COIN_METADATA = {
   coinName: process.env.NVX_TOKEN_NAME || 'Nova Coin (NexVora)',
   coinSymbol: NEXVORA_NETWORK_DEFAULTS.mainnet.nativeCurrency.symbol,
   tokenDecimals: NEXVORA_NETWORK_DEFAULTS.mainnet.nativeCurrency.decimals,
-  totalSupply: process.env.NVX_TOTAL_SUPPLY || '1000000000',
+  totalSupply: process.env.NVX_TOTAL_SUPPLY || '10000000',
   tokenStandard: process.env.NVX_TOKEN_STANDARD || 'NRC-20 / ERC-20',
   tokenContractAddress: process.env.NVX_CONTRACT_MAINNET || '',
   testnetContractAddress: process.env.NVX_CONTRACT_TESTNET || '',
