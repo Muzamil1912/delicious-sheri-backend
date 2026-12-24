@@ -1,10 +1,168 @@
 const router = require('express').Router();
+const prisma = require('../utils/db');
 const { requireAdmin } = require('../middleware/adminAuth.middleware');
 const { getAdSenseConfigStatus, getAdSenseReport } = require('../services/adsenseAnalytics');
 
+async function buildUnifiedAdAnalytics({ range = 'LAST_7_DAYS', includeGoogleReport = true } = {}) {
+  const [ads, cfg] = await Promise.all([
+    prisma.novaAd.findMany({ orderBy: { createdAt: 'desc' } }),
+    prisma.novaConfig.findUnique({ where: { key: 'main' } }),
+  ]);
+
+  const adNetworksConfig =
+    cfg?.adNetworksConfig && typeof cfg.adNetworksConfig === 'object' ? cfg.adNetworksConfig : {};
+
+  let googleReport = null;
+  let googleError = null;
+  if (includeGoogleReport) {
+    try {
+      googleReport = await getAdSenseReport({ range });
+    } catch (err) {
+      googleError = err.message || 'Unable to load Google AdSense API report.';
+    }
+  }
+
+  let totalTrackedImpressions = 0;
+  let totalTrackedClicks = 0;
+  let totalEstimatedThirdPartyUsd = 0;
+
+  const byNetwork = new Map();
+  const byPlacement = new Map();
+
+  const adBreakdown = ads.map((ad) => {
+    const impressions = Number(ad.impressions || 0);
+    const clicks = Number(ad.clicks || 0);
+    const cpmRateUsd = Number(ad.cpmRateUsd || 2.5);
+    const estUsd = Number(((impressions / 1000) * cpmRateUsd + clicks * 0.03).toFixed(4));
+    const ctrPct = impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0;
+    const networkName = String(ad.network || 'Third-Party Sponsor').trim() || 'Third-Party Sponsor';
+    const placement = String(ad.position || 'middle').trim() || 'middle';
+    const pages = Array.isArray(ad.displayPages) ? ad.displayPages : ['All'];
+
+    totalTrackedImpressions += impressions;
+    totalTrackedClicks += clicks;
+    totalEstimatedThirdPartyUsd += estUsd;
+
+    const netAcc = byNetwork.get(networkName) || {
+      network: networkName,
+      activeCount: 0,
+      totalCount: 0,
+      impressions: 0,
+      clicks: 0,
+      estimatedUsd: 0,
+    };
+    netAcc.totalCount += 1;
+    if (ad.isActive) netAcc.activeCount += 1;
+    netAcc.impressions += impressions;
+    netAcc.clicks += clicks;
+    netAcc.estimatedUsd = Number((netAcc.estimatedUsd + estUsd).toFixed(4));
+    byNetwork.set(networkName, netAcc);
+
+    const placeAcc = byPlacement.get(placement) || {
+      placement,
+      activeCount: 0,
+      impressions: 0,
+      clicks: 0,
+      estimatedUsd: 0,
+    };
+    if (ad.isActive) placeAcc.activeCount += 1;
+    placeAcc.impressions += impressions;
+    placeAcc.clicks += clicks;
+    placeAcc.estimatedUsd = Number((placeAcc.estimatedUsd + estUsd).toFixed(4));
+    byPlacement.set(placement, placeAcc);
+
+    return {
+      id: ad.id,
+      title: ad.title,
+      network: networkName,
+      mediaType: ad.mediaType,
+      position: placement,
+      displayPages: pages,
+      targetUrl: ad.targetUrl || '',
+      code: ad.code || '',
+      imageUrl: ad.imageUrl || '',
+      videoUrl: ad.videoUrl || '',
+      cpmRateUsd,
+      impressions,
+      clicks,
+      ctrPct,
+      estimatedUsd: estUsd,
+      isActive: Boolean(ad.isActive),
+      createdAt: ad.createdAt,
+    };
+  });
+
+  const googleEarningsUsd = Number(googleReport?.summary?.estimatedEarningsUsd || 0);
+  const googleImpressions = Number(googleReport?.summary?.impressions || 0);
+  const googleClicks = Number(googleReport?.summary?.clicks || 0);
+
+  return {
+    ok: true,
+    range,
+    googleAdSense: {
+      status: getAdSenseConfigStatus(),
+      report: googleReport,
+      error: googleError,
+    },
+    settings: {
+      adsenseClientId: adNetworksConfig.adsenseClientId || 'ca-pub-3832602020908549',
+      adsenseDefaultSlotId: adNetworksConfig.adsenseDefaultSlotId || '',
+      adsenseAutoAdsEnabled: adNetworksConfig.adsenseAutoAdsEnabled !== false,
+      thirdPartyNetworks: Array.isArray(adNetworksConfig.thirdPartyNetworks) ? adNetworksConfig.thirdPartyNetworks : [],
+    },
+    totals: {
+      activeAdsCount: adBreakdown.filter((a) => a.isActive).length,
+      totalAdsCount: adBreakdown.length,
+      trackedImpressions: totalTrackedImpressions,
+      trackedClicks: totalTrackedClicks,
+      combinedImpressions: totalTrackedImpressions + googleImpressions,
+      combinedClicks: totalTrackedClicks + googleClicks,
+      trackedEstimatedUsd: Number(totalEstimatedThirdPartyUsd.toFixed(4)),
+      googleEarningsUsd,
+      combinedEstimatedUsd: Number((totalEstimatedThirdPartyUsd + googleEarningsUsd).toFixed(4)),
+    },
+    byNetwork: Array.from(byNetwork.values()).sort((a, b) => b.estimatedUsd - a.estimatedUsd),
+    byPlacement: Array.from(byPlacement.values()).sort((a, b) => b.impressions - a.impressions),
+    ads: adBreakdown,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+// Public-safe live ad & revenue summary for website dashboard (no secrets or OAuth internals)
+router.get('/public-summary', async (req, res) => {
+  try {
+    const data = await buildUnifiedAdAnalytics({ range: 'LAST_7_DAYS', includeGoogleReport: true });
+    return res.json({
+      ok: true,
+      publisherId: data.settings.adsenseClientId,
+      googleConnected: Boolean(data.googleAdSense?.report?.configured),
+      totals: data.totals,
+      byNetwork: data.byNetwork,
+      byPlacement: data.byPlacement,
+      activeAds: data.ads
+        .filter((a) => a.isActive)
+        .map(({ id, title, network, position, displayPages, impressions, clicks, ctrPct, estimatedUsd, targetUrl }) => ({
+          id,
+          title,
+          network,
+          position,
+          displayPages,
+          impressions,
+          clicks,
+          ctrPct,
+          estimatedUsd,
+          targetUrl,
+        })),
+      fetchedAt: data.fetchedAt,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || 'Unable to load ad analytics.' });
+  }
+});
+
+// Admin-only routes below
 router.use(requireAdmin);
 
-// Returns non-secret AdSense API configuration status and setup checklist
 router.get('/status', (req, res) => {
   return res.json({
     ok: true,
@@ -12,7 +170,6 @@ router.get('/status', (req, res) => {
   });
 });
 
-// Fetches authentic live Google AdSense Management API v2 report data
 router.get('/report', async (req, res) => {
   try {
     const range = String(req.query.range || 'LAST_7_DAYS').trim().toUpperCase();
@@ -26,6 +183,45 @@ router.get('/report', async (req, res) => {
       error: err.message || 'Failed to load live Google AdSense report.',
       setupSteps: getAdSenseConfigStatus().setupSteps,
     });
+  }
+});
+
+// Unified Google AdSense + Third-Party Ad Manager & Revenue Analytics
+router.get('/unified-dashboard', async (req, res) => {
+  try {
+    const range = String(req.query.range || 'LAST_7_DAYS').trim().toUpperCase();
+    const payload = await buildUnifiedAdAnalytics({ range, includeGoogleReport: true });
+    return res.json(payload);
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || 'Unable to load unified ad analytics.' });
+  }
+});
+
+// Save Google AdSense & Third-Party Ad Network settings
+router.put('/settings', async (req, res) => {
+  try {
+    const { adsenseClientId, adsenseDefaultSlotId, adsenseAutoAdsEnabled, thirdPartyNetworks } = req.body || {};
+    let cfg = await prisma.novaConfig.findUnique({ where: { key: 'main' } });
+    if (!cfg) cfg = await prisma.novaConfig.create({ data: { key: 'main' } });
+    const prev = cfg.adNetworksConfig && typeof cfg.adNetworksConfig === 'object' ? cfg.adNetworksConfig : {};
+
+    const next = {
+      ...prev,
+      adsenseClientId: String(adsenseClientId || prev.adsenseClientId || 'ca-pub-3832602020908549').trim(),
+      adsenseDefaultSlotId: String(adsenseDefaultSlotId ?? prev.adsenseDefaultSlotId ?? '').trim(),
+      adsenseAutoAdsEnabled: adsenseAutoAdsEnabled !== undefined ? Boolean(adsenseAutoAdsEnabled) : prev.adsenseAutoAdsEnabled !== false,
+      thirdPartyNetworks: Array.isArray(thirdPartyNetworks) ? thirdPartyNetworks : prev.thirdPartyNetworks || [],
+      updatedAt: new Date().toISOString(),
+    };
+
+    await prisma.novaConfig.update({
+      where: { key: 'main' },
+      data: { adNetworksConfig: next },
+    });
+
+    return res.json({ ok: true, settings: next });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || 'Failed to update ad network settings.' });
   }
 });
 

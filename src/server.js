@@ -38,6 +38,7 @@ const platformOpsRoutes = require('./routes/platformOps.routes');
 const auraEcosystemRoutes = require('./routes/auraEcosystem.routes');
 const whatsappRoutes = require('./routes/whatsapp.routes');
 const adsenseRoutes = require('./routes/adsense.routes');
+const fiatEscrowRoutes = require('./routes/fiatEscrow.routes');
 const { startAuraQueueWorker } = require('./services/auraJobQueue');
 
 const { errorHandler, notFound } = require('./middleware/error.middleware');
@@ -106,6 +107,8 @@ app.use('/api/admin/ops', authLimiter, platformOpsRoutes);
 app.use('/api/aura-ecosystem', authLimiter, auraEcosystemRoutes);
 app.use('/api/whatsapp', authLimiter, whatsappRoutes);
 app.use('/api/admin/adsense', authLimiter, adsenseRoutes);
+app.use('/api/adsense', authLimiter, adsenseRoutes);
+app.use('/api/fiat-trade', authLimiter, fiatEscrowRoutes);
 
 app.use(notFound);
 app.use(errorHandler);
