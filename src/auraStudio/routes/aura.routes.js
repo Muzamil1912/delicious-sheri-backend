@@ -1,7 +1,12 @@
 const router = require('express').Router();
-const { loadDb, saveDb, genId } = require('../config/store');
+const { loadDb, saveDb } = require('../config/store');
 const { requireAuth, requireOwner, optionalAuth } = require('../middleware/auth.middleware');
 const {
+  getModelsAndPluginsState,
+  selectActiveModel,
+  addCustomModel,
+  togglePlugin,
+  addCustomPlugin,
   checkOllamaStatus,
   chatWithAura,
   generateImageFromPrompt,
@@ -9,33 +14,77 @@ const {
   generateVoiceConfig,
   addTrainingSample,
 } = require('../services/auraEngine');
-const { SUPPORTED_LANGUAGES, detectLanguage, translateText } = require('../services/translationService');
-const { getIo } = require('../services/securityGuardian');
+const { SUPPORTED_LANGUAGES, translateText } = require('../services/translationService');
 
-// Aura Status & Independent Model Health
+// Aura Status, Active Model, Plugins & Independent Engine Health
 router.get('/status', async (req, res) => {
   const db = loadDb();
   const ollama = await checkOllamaStatus();
+  const modelState = getModelsAndPluginsState();
   return res.json({
     ok: true,
     auraConfig: db.auraConfig,
+    ...modelState,
     trainingSamplesCount: db.auraTrainingData.length,
     ollama,
     supportedLanguages: SUPPORTED_LANGUAGES,
   });
 });
 
-// Live Voice/Text/Vision Chat with Independent Aura AI
+// Admin Panel Model/Version Selector & Plugins Endpoints
+router.get('/models', (req, res) => {
+  return res.json({ ok: true, ...getModelsAndPluginsState() });
+});
+
+router.put('/models/select', requireAuth, requireOwner, (req, res) => {
+  try {
+    const { modelId } = req.body || {};
+    if (!modelId) return res.status(400).json({ error: 'modelId is required.' });
+    const state = selectActiveModel(String(modelId));
+    return res.json({ ok: true, message: `Switched active AI model to ${state.activeModel.name}.`, ...state });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/models/custom', requireAuth, requireOwner, (req, res) => {
+  try {
+    const state = addCustomModel(req.body || {});
+    return res.status(201).json({ ok: true, message: `Added & activated custom model ${state.activeModel.name}.`, ...state });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+router.put('/plugins/:pluginId', requireAuth, requireOwner, (req, res) => {
+  try {
+    const state = togglePlugin(req.params.pluginId, req.body?.enabled);
+    return res.json({ ok: true, ...state });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/plugins/custom', requireAuth, requireOwner, (req, res) => {
+  try {
+    const state = addCustomPlugin(req.body || {});
+    return res.status(201).json({ ok: true, ...state });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+// Live Continuous Voice/Text/Vision/Autonomous Video Execution Chat
 router.post('/chat', optionalAuth, async (req, res) => {
   try {
-    const { prompt, language = 'en', visionContext = null, mood = 'helpful' } = req.body || {};
+    const { prompt, language = 'auto', visionContext = null, uploadedMedia = [], mood = 'helpful' } = req.body || {};
     if (!String(prompt || '').trim()) {
-      return res.status(400).json({ error: 'Please provide a message or voice transcript for Aura.' });
+      return res.status(400).json({ error: 'Please provide a message or voice transcript for Aura AI.' });
     }
-    const result = await chatWithAura({ prompt, language, visionContext, mood });
+    const result = await chatWithAura({ prompt, language, visionContext, uploadedMedia, mood });
     return res.json({ ok: true, ...result });
   } catch (err) {
-    return res.status(500).json({ error: err.message || 'Aura chat failed.' });
+    return res.status(500).json({ error: err.message || 'Aura AI request failed.' });
   }
 });
 
@@ -48,14 +97,14 @@ router.post('/generate/image', optionalAuth, (req, res) => {
 });
 
 router.post('/generate/video', optionalAuth, (req, res) => {
-  const { prompt, durationSec = 15, style = 'cinematic', language = 'en' } = req.body || {};
+  const { prompt, durationSec = 16, style = '3d-render', language = 'auto', uploadedMedia = [] } = req.body || {};
   if (!String(prompt || '').trim()) return res.status(400).json({ error: 'Video prompt is required.' });
-  const video = generateVideoFromPrompt({ prompt, durationSec, style, language });
+  const video = generateVideoFromPrompt({ prompt, durationSec, style, language, uploadedMedia });
   return res.json({ ok: true, video });
 });
 
 router.post('/generate/voice', optionalAuth, (req, res) => {
-  const { text, language = 'en', rate = 1.0, pitch = 1.0 } = req.body || {};
+  const { text, language = 'auto', rate = 1.0, pitch = 1.0 } = req.body || {};
   if (!String(text || '').trim()) return res.status(400).json({ error: 'Voice text is required.' });
   const voice = generateVoiceConfig({ text, language, rate, pitch });
   return res.json({ ok: true, voice });
@@ -74,7 +123,7 @@ router.get('/training', requireAuth, (req, res) => {
 router.post('/training', requireAuth, requireOwner, (req, res) => {
   const { topic, promptText, idealReply, language = 'en', tags = [] } = req.body || {};
   if (!String(promptText || '').trim() || !String(idealReply || '').trim()) {
-    return res.status(400).json({ error: 'Both sample prompt and ideal Aura reply are required.' });
+    return res.status(400).json({ error: 'Both sample prompt and ideal Aura AI reply are required.' });
   }
   const result = addTrainingSample({
     ownerId: req.user.id,
@@ -103,101 +152,12 @@ router.put('/config', requireAuth, requireOwner, (req, res) => {
   return res.json({ ok: true, auraConfig: db.auraConfig });
 });
 
-// Real-Time Global Multilingual Translation & Customer <-> Owner Urdu Bridge
+// Internal multilingual translation helper (used transparently by Aura AI voice/chat)
 router.post('/translate', async (req, res) => {
   const { text, sourceLang = 'auto', targetLang = 'ur' } = req.body || {};
   if (!String(text || '').trim()) return res.status(400).json({ error: 'Text to translate is required.' });
   const result = await translateText({ text, sourceLang, targetLang });
   return res.json({ ok: true, ...result });
-});
-
-router.get('/bridge/:sessionId', (req, res) => {
-  const db = loadDb();
-  const session = db.translationSessions[req.params.sessionId] || {
-    sessionId: req.params.sessionId,
-    customerLang: 'en',
-    ownerLang: 'ur',
-    messages: [],
-  };
-  return res.json({ ok: true, session });
-});
-
-router.post('/bridge/message', async (req, res) => {
-  const {
-    sessionId = 'live-storefront',
-    senderRole = 'customer', // 'customer' | 'owner'
-    text = '',
-    ownerLang = 'ur',
-    customerLangOverride = null,
-  } = req.body || {};
-
-  if (!String(text).trim()) {
-    return res.status(400).json({ error: 'Message text is required.' });
-  }
-
-  const db = loadDb();
-  if (!db.translationSessions[sessionId]) {
-    db.translationSessions[sessionId] = {
-      sessionId,
-      customerLang: 'en',
-      ownerLang: ownerLang || 'ur',
-      messages: [],
-    };
-  }
-  const session = db.translationSessions[sessionId];
-  session.ownerLang = ownerLang || session.ownerLang || 'ur';
-
-  let sourceLang;
-  let targetLang;
-  let foreignLanguagePrompt = null;
-
-  if (senderRole === 'customer') {
-    sourceLang = customerLangOverride || detectLanguage(text);
-    session.customerLang = sourceLang;
-    targetLang = session.ownerLang;
-    if (sourceLang !== targetLang) {
-      const langMeta = SUPPORTED_LANGUAGES.find((l) => l.code === sourceLang);
-      foreignLanguagePrompt = `Aura detected a customer speaking ${langMeta?.name || sourceLang.toUpperCase()}. Auto-translating to ${
-        session.ownerLang.toUpperCase()
-      } for Owner.`;
-    }
-  } else {
-    sourceLang = session.ownerLang;
-    targetLang = session.customerLang || 'en';
-  }
-
-  const translated = await translateText({ text, sourceLang, targetLang });
-
-  const msg = {
-    id: genId('tmsg'),
-    sessionId,
-    senderRole,
-    originalLang: translated.detectedLang,
-    targetLang: translated.targetLang,
-    originalText: translated.originalText,
-    translatedText: translated.translatedText,
-    engine: translated.engine,
-    foreignLanguagePrompt,
-    createdAt: new Date().toISOString(),
-  };
-
-  session.messages.push(msg);
-  if (session.messages.length > 100) session.messages = session.messages.slice(-100);
-  saveDb();
-
-  const io = getIo();
-  if (io) {
-    io.to(`translate:${sessionId}`).emit('bridge:message', msg);
-    if (foreignLanguagePrompt) {
-      io.to('owner:guardian').emit('bridge:foreign-customer-prompt', {
-        sessionId,
-        prompt: foreignLanguagePrompt,
-        message: msg,
-      });
-    }
-  }
-
-  return res.status(201).json({ ok: true, message: msg, session });
 });
 
 module.exports = router;

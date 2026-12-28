@@ -1,12 +1,12 @@
 {
-  "name": "Aura Studio — Free Video, Photo, 3D & AI Platform",
-  "short_name": "Aura Studio",
-  "description": "100% free CapCut-style video, photo, and 3D creative studio with independent Aura AI and RBAC security.",
+  "name": "Aura AI.com — Autonomous Voice, Video & 3D Platform",
+  "short_name": "Aura AI.com",
+  "description": "Autonomous multilingual voice AI, 100% free 3D & video creator, and zero-trust RBAC control platform.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#070a13",
+  "background_color": "#060913",
   "theme_color": "#00f2ff",
   "categories": ["photo", "video", "productivity", "utilities"],
   "icons": [
@@ -25,14 +25,14 @@
   ],
   "shortcuts": [
     {
-      "name": "Open Free Studio",
-      "short_name": "Studio",
-      "url": "./?tab=studio"
-    },
-    {
-      "name": "Aura Live Voice & Vision",
+      "name": "Start Aura AI",
       "short_name": "Aura AI",
       "url": "./?tab=aura"
+    },
+    {
+      "name": "Video & 3D Creator",
+      "short_name": "Creator",
+      "url": "./?tab=creator"
     }
   ]
 }

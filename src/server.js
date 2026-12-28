@@ -41,6 +41,7 @@ const auraEcosystemRoutes = require('./routes/auraEcosystem.routes');
 const whatsappRoutes = require('./routes/whatsapp.routes');
 const adsenseRoutes = require('./routes/adsense.routes');
 const fiatEscrowRoutes = require('./routes/fiatEscrow.routes');
+const auraModelsRoutes = require('./routes/auraModels.routes');
 const { auraStudioRouter, hydrateAuraStudioStore, bindAuraStudioSocket } = require('./auraStudio');
 const { startAuraQueueWorker } = require('./services/auraJobQueue');
 
@@ -112,15 +113,24 @@ app.use('/api/whatsapp', authLimiter, whatsappRoutes);
 app.use('/api/admin/adsense', authLimiter, adsenseRoutes);
 app.use('/api/adsense', authLimiter, adsenseRoutes);
 app.use('/api/fiat-trade', authLimiter, fiatEscrowRoutes);
+app.use('/api/admin/aura-models', authLimiter, auraModelsRoutes);
 app.use('/api/aura-studio', authLimiter, auraStudioRouter);
+app.use('/api/aura-ai', authLimiter, auraStudioRouter);
 
-// Serve live Aura Studio PWA (Free CapCut-Style Video/3D Studio, Aura AI & Master RBAC) at /aura-studio/
+// Serve live Aura AI.com PWA at canonical /aura-ai/ (and keep /aura-studio/ seamlessly working)
 const auraStudioPublicDir = path.join(__dirname, '..', 'public', 'aura-studio');
 if (fs.existsSync(auraStudioPublicDir)) {
+  app.use('/aura-ai', (req, res, next) => {
+    if (req.originalUrl === '/aura-ai') return res.redirect(301, '/aura-ai/');
+    return next();
+  });
+  app.use('/aura-ai', express.static(auraStudioPublicDir));
+  app.get('/aura-ai/*', (req, res) => {
+    res.sendFile(path.join(auraStudioPublicDir, 'index.html'));
+  });
+
   app.use('/aura-studio', (req, res, next) => {
-    if (req.originalUrl === '/aura-studio') {
-      return res.redirect(301, '/aura-studio/');
-    }
+    if (req.originalUrl === '/aura-studio') return res.redirect(301, '/aura-ai/');
     return next();
   });
   app.use('/aura-studio', express.static(auraStudioPublicDir));

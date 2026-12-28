@@ -15,8 +15,8 @@ const DB_FILE = path.join(DATA_DIR, 'aura-studio-db.json');
 const RBAC_ASSETS = [
   {
     id: 'studio',
-    label: 'CapCut-Style Media & 3D Studio',
-    routePath: '/studio',
+    label: 'Aura AI Video, Photo & 3D Creator',
+    routePath: '/creator',
     description: 'Free multi-track video, photo retouching, and Three.js 3D engine',
     microFeatures: [
       { key: 'timeline_edit', label: 'Multi-Track Video & Audio Timeline' },
