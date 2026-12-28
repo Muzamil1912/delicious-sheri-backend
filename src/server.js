@@ -117,7 +117,12 @@ app.use('/api/aura-studio', authLimiter, auraStudioRouter);
 // Serve live Aura Studio PWA (Free CapCut-Style Video/3D Studio, Aura AI & Master RBAC) at /aura-studio/
 const auraStudioPublicDir = path.join(__dirname, '..', 'public', 'aura-studio');
 if (fs.existsSync(auraStudioPublicDir)) {
-  app.get('/aura-studio', (req, res) => res.redirect(301, '/aura-studio/'));
+  app.use('/aura-studio', (req, res, next) => {
+    if (req.originalUrl === '/aura-studio') {
+      return res.redirect(301, '/aura-studio/');
+    }
+    return next();
+  });
   app.use('/aura-studio', express.static(auraStudioPublicDir));
   app.get('/aura-studio/*', (req, res) => {
     res.sendFile(path.join(auraStudioPublicDir, 'index.html'));
