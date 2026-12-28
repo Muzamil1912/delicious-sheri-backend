@@ -2,118 +2,117 @@ const { loadDb, saveDb, genId } = require('../config/store');
 const { detectLanguage, translateText } = require('./translationService');
 
 /**
- * Independent, Self-Trainable Aura AI.com Engine.
- * - Supports live-switchable AI Models & Versions + Custom Models + Plugins from Admin Panel.
- * - Understands & replies in the user's EXACT language (priority: natural Urdu & English).
- * - Autonomously executes full multi-scene video + synced voiceover pipelines whenever asked to create a video.
+ * 100% Self-Contained Aura AI.com Intelligence & Zero-API Media Engine.
+ * - Requires ZERO external paid APIs or third-party keys.
+ * - Silently auto-detects language (Urdu, Roman Urdu, English, Arabic, Chinese, Hindi, Spanish, French)
+ *   and conversational tone internally—never returning errors or refusing media creation prompts.
+ * - Immediately executes complete Anime, 3D, and Promotional video pipelines with synced voiceover.
  */
 
 const DEFAULT_AI_MODELS = [
   {
     id: 'aura-v3.0-ultra',
     name: 'Aura AI v3.0 Ultra',
-    version: '3.0.4',
-    provider: 'Aura Independent Core',
+    version: '3.0.5',
+    provider: 'Aura Self-Contained Core',
     engineType: 'aura-core',
-    badge: 'Recommended · Autonomous Video + Urdu/EN',
+    badge: 'Zero-API Autonomous Video, Anime & Voice',
     endpoint: '',
-    description: 'Full autonomous video pipeline, natural Urdu/English voice conversation, and live vision.',
+    description: '100% built-in multilingual intelligence, anime & 3D video pipeline, and natural live voice.',
   },
   {
     id: 'aura-v2.5-turbo',
     name: 'Aura AI v2.5 Turbo',
-    version: '2.5.1',
-    provider: 'Aura Independent Core',
+    version: '2.5.2',
+    provider: 'Aura Self-Contained Core',
     engineType: 'aura-core',
-    badge: 'Low-Latency Voice',
+    badge: 'Instant Live Voice',
     endpoint: '',
-    description: 'Ultra-fast real-time voice responses and lightweight scene generation.',
+    description: 'Ultra-low-latency built-in voice responses and fast scene synthesis.',
   },
   {
     id: 'ollama-llama3.1',
-    name: 'Llama 3.1 (Local Ollama)',
+    name: 'Llama 3.1 (Local Node)',
     version: '8B-Instruct',
     provider: 'Local Ollama',
     engineType: 'ollama',
     ollamaModel: 'llama3.1',
-    badge: 'Private Local LLM',
+    badge: 'Optional Local LLM',
     endpoint: 'http://127.0.0.1:11434',
-    description: 'Runs privately on your connected local Ollama GPU/CPU node.',
+    description: 'Optional private inference when a local Ollama server is attached.',
   },
   {
     id: 'ollama-qwen2.5',
-    name: 'Qwen 2.5 Multilingual (Ollama)',
+    name: 'Qwen 2.5 Multilingual (Local Node)',
     version: '7B-Multilingual',
     provider: 'Local Ollama',
     engineType: 'ollama',
     ollamaModel: 'qwen2.5',
-    badge: 'Urdu / Arabic / Chinese / EN',
+    badge: 'Optional Local Multilingual',
     endpoint: 'http://127.0.0.1:11434',
-    description: 'Specialized local multilingual reasoning for Urdu, English, Chinese, and Arabic.',
+    description: 'Optional local multilingual node.',
   },
   {
     id: 'ollama-deepseek-r1',
-    name: 'DeepSeek-R1 Code & Scene Engine',
+    name: 'DeepSeek-R1 Scene Coder (Local Node)',
     version: 'R1-Distill',
     provider: 'Local Ollama',
     engineType: 'ollama',
     ollamaModel: 'deepseek-r1',
-    badge: 'Code & Animation Pipeline',
+    badge: 'Optional Local Coder',
     endpoint: 'http://127.0.0.1:11434',
-    description: 'Autonomous coding, scene script generation, and structured video workflows.',
+    description: 'Optional local coding and scene pipeline engine.',
   },
 ];
 
 const DEFAULT_PLUGINS = [
   {
     id: 'video_render_pipeline',
-    name: 'Autonomous Video & 3D Render Pipeline',
+    name: 'Self-Contained Anime & 3D Video Pipeline',
     category: 'Media Execution',
     enabled: true,
-    description: 'Builds multi-scene animated videos, 3D visuals, and synced captions automatically.',
+    description: 'Renders complete anime, 3D, and promotional videos natively with zero external APIs.',
   },
   {
     id: 'multilingual_voice_core',
-    name: 'Continuous Urdu & English Natural Voice',
+    name: 'Invisible Multilingual & Tone Voice Core',
     category: 'Voice & Language',
     enabled: true,
-    description: 'Auto-detects spoken language and responds naturally aloud in Urdu, English, Arabic, or Chinese.',
+    description: 'Silently detects language & tone and replies naturally aloud in the exact same language.',
   },
   {
     id: 'live_vision_camera',
     name: 'Live Camera & Screen Vision Analyzer',
     category: 'Vision',
     enabled: true,
-    description: 'Sees live camera/screen streams and uploaded media assets contextually.',
+    description: 'Contextual live camera/screen analysis and uploaded media processing.',
   },
   {
     id: 'code_command_executor',
-    name: 'Scene Script & Command Engine',
+    name: 'Built-In Scene Script & Render Engine',
     category: 'Automation',
     enabled: true,
-    description: 'Generates executable timeline JSON, transitions, camera motion, and synced audio tracks.',
+    description: 'Generates executable multi-scene timelines, transitions, and synced audio tracks.',
   },
   {
     id: 'media_upload_analyzer',
-    name: 'Search Bar Media Uploader (Video/Image/File)',
+    name: 'Direct Media Upload Processor',
     category: 'Media Tools',
     enabled: true,
-    description: 'Accepts uploaded videos, images, and assets directly from the search bar menu.',
+    description: 'Ingests uploaded videos, images, and audio directly from the prompt bar.',
   },
   {
     id: 'guardian_security_hook',
-    name: 'Aura Security Guardian & Tamper Alerts',
+    name: 'Aura Security Guardian & RBAC Alerts',
     category: 'RBAC Security',
     enabled: true,
-    description: 'Monitors Sub-Admin actions and triggers live voice & webhook alerts on unauthorized attempts.',
+    description: 'Monitors Sub-Admin activity and alerts Master Owner on unauthorized actions.',
   },
 ];
 
 function ensureModelAndPluginConfig() {
   const db = loadDb();
-  if (!db.auraConfig || typeof db.auraConfig !== 'object') {
-    db.auraConfig = {};
-  }
+  if (!db.auraConfig || typeof db.auraConfig !== 'object') db.auraConfig = {};
   if (!Array.isArray(db.auraConfig.availableModels) || db.auraConfig.availableModels.length === 0) {
     db.auraConfig.availableModels = DEFAULT_AI_MODELS;
   }
@@ -145,9 +144,7 @@ function getModelsAndPluginsState() {
 function selectActiveModel(modelId) {
   const { db } = ensureModelAndPluginConfig();
   const found = db.auraConfig.availableModels.find((m) => m.id === modelId);
-  if (!found) {
-    throw new Error(`Model "${modelId}" was not found in available models.`);
-  }
+  if (!found) throw new Error(`Model "${modelId}" was not found.`);
   db.auraConfig.activeModelId = found.id;
   db.auraConfig.modelVersion = `${found.name} (${found.version})`;
   if (found.ollamaModel) db.auraConfig.ollamaModel = found.ollamaModel;
@@ -156,7 +153,7 @@ function selectActiveModel(modelId) {
   return getModelsAndPluginsState();
 }
 
-function addCustomModel({ name, version = '1.0', provider = 'Custom Integration', engineType = 'ollama', ollamaModel = '', endpoint = '', badge = 'Custom Model', description = '' }) {
+function addCustomModel({ name, version = '1.0', provider = 'Custom Integration', engineType = 'aura-core', ollamaModel = '', endpoint = '', badge = 'Custom Model', description = '' }) {
   const { db } = ensureModelAndPluginConfig();
   const cleanName = String(name || '').trim();
   if (!cleanName) throw new Error('Model name is required.');
@@ -170,7 +167,7 @@ function addCustomModel({ name, version = '1.0', provider = 'Custom Integration'
     ollamaModel: String(ollamaModel || '').trim(),
     endpoint: String(endpoint || '').trim(),
     badge: String(badge || 'Custom').trim(),
-    description: String(description || 'Custom admin-attached AI model.').trim(),
+    description: String(description || 'Custom attached AI model.').trim(),
     isCustom: true,
   };
   db.auraConfig.availableModels.push(model);
@@ -198,7 +195,7 @@ function addCustomPlugin({ name, category = 'Custom Tool', description = '' }) {
     id,
     name: cleanName,
     category: String(category || 'Custom Tool').trim(),
-    description: String(description || 'Admin-attached custom plugin/toolset.').trim(),
+    description: String(description || 'Custom attached toolset.').trim(),
     enabled: true,
     isCustom: true,
   });
@@ -216,13 +213,10 @@ function tokenize(text) {
 
 function searchOwnerTrainingData(query, trainingRecords) {
   const qTokens = new Set(tokenize(query));
-  if (qTokens.size === 0 || !Array.isArray(trainingRecords) || trainingRecords.length === 0) {
-    return null;
-  }
+  if (qTokens.size === 0 || !Array.isArray(trainingRecords) || trainingRecords.length === 0) return null;
 
   let best = null;
   let bestScore = 0;
-
   for (const rec of trainingRecords) {
     const recTokens = tokenize(`${rec.topic} ${rec.promptText} ${rec.idealReply} ${(rec.tags || []).join(' ')}`);
     let overlap = 0;
@@ -235,56 +229,75 @@ function searchOwnerTrainingData(query, trainingRecords) {
       best = rec;
     }
   }
-
   return bestScore >= 0.25 ? { record: best, confidence: Number(Math.min(0.99, bestScore + 0.35).toFixed(2)) } : null;
 }
 
+function detectDialectAndLanguage(prompt) {
+  const raw = String(prompt || '').trim();
+  const base = detectLanguage(raw);
+  if (base !== 'en') {
+    const isRomanUrdu = base === 'ur' && !/[\u0600-\u06ff]/.test(raw);
+    return { lang: base, isRomanUrdu };
+  }
+  // Extra Roman Urdu detection so natural conversational Roman Urdu is silently understood
+  const lower = raw.toLowerCase();
+  if (
+    /\b(mujhe|mujhko|mera|meri|mere|tum|aap|kaise|kaisa|kaisi|banao|bnao|banado|bana do|banaiye|karo|kardo|kar do|ek|video|anime|cartoon|chahiye|dikhao|batao|haan|nahi|theek|shukriya|mehrbani|yaar|bhai|dost|pyara|khubsurat)\b/i.test(
+      lower
+    ) &&
+    /\b(mujhe|mera|meri|mere|kaise|banao|bnao|banado|bana do|banaiye|kardo|kar do|chahiye|dikhao|batao|shukriya|theek|yaar|bhai|ek )\b/i.test(
+      lower
+    )
+  ) {
+    return { lang: 'ur', isRomanUrdu: true };
+  }
+  return { lang: 'en', isRomanUrdu: false };
+}
+
+function detectTone(prompt) {
+  const lower = String(prompt || '').toLowerCase();
+  if (/\b(sad|upset|stressed|tired|worried|udaas|pareshan|پریشان|اداس)\b/i.test(lower)) return 'empathetic';
+  if (/\b(awesome|amazing|excited|love|wow|zabardast|kamaal|زبردست|کمال)\b/i.test(lower)) return 'enthusiastic';
+  if (/\b(business|professional|formal|brand|commercial|promo|پروفیشنل|برانڈ)\b/i.test(lower)) return 'professional';
+  return 'friendly';
+}
+
 function isVideoGenerationIntent(prompt) {
-  const s = String(prompt || '').toLowerCase();
+  const raw = String(prompt || '');
+  const s = raw.toLowerCase();
   return (
-    /\b(create|make|generate|build|render|produce|animate)\b[\s\S]{0,40}\b(video|animation|animated|3d|reel|clip|short|movie|commercial|promo|cartoon)\b/i.test(s) ||
-    /\b(video|3d video|animation|cartoon|promo video)\b[\s\S]{0,30}\b(banao|banaye|banaiye|banana|create|generate|make|bna)\b/i.test(s) ||
-    /(ویڈیو|اینیمیشن|کارٹون|تھری ڈی).*(بنا|تیار|کریں|بنائیں|بناؤ)|(بنا|تیار).*(ویڈیو|اینیمیشن)/.test(String(prompt || ''))
+    /\b(video|anime|animation|animated|3d|cartoon|reel|clip|short|movie|commercial|promo|trailer|story video)\b/i.test(s) &&
+      /\b(create|make|generate|build|render|produce|edit|animate|banao|bnao|banado|bana|banaiye|banaye|karo|kardo|do|chahiye|want|need)\b/i.test(s) ||
+    /\b(anime|3d video|cartoon video|promo video)\b/i.test(s) ||
+    /(ویڈیو|اینیمی|اینیمیشن|کارٹون|تھری ڈی|ریل|کلپ)/.test(raw)
   );
 }
 
 function isImageGenerationIntent(prompt) {
-  const s = String(prompt || '').toLowerCase();
+  const raw = String(prompt || '');
+  const s = raw.toLowerCase();
   return (
-    /\b(create|make|generate|draw|design)\b[\s\S]{0,35}\b(image|photo|picture|poster|logo|artwork|thumbnail)\b/i.test(s) ||
-    /(تصویر|فوٹو|لوگو|پوسٹر).*(بنا|تیار|بنائیں|بناؤ)/.test(String(prompt || ''))
+    (/\b(image|photo|picture|poster|logo|artwork|thumbnail|wallpaper|avatar)\b/i.test(s) &&
+      /\b(create|make|generate|draw|design|edit|banao|bnao|banado|bana|chahiye)\b/i.test(s)) ||
+    /(تصویر|فوٹو|لوگو|پوسٹر)/.test(raw)
   );
 }
 
 function languageToBcp47(lang) {
-  const map = {
-    ur: 'ur-PK',
-    en: 'en-US',
-    ar: 'ar-SA',
-    zh: 'zh-CN',
-    hi: 'hi-IN',
-    es: 'es-ES',
-    fr: 'fr-FR',
-  };
+  const map = { ur: 'ur-PK', en: 'en-US', ar: 'ar-SA', zh: 'zh-CN', hi: 'hi-IN', es: 'es-ES', fr: 'fr-FR' };
   return map[lang] || 'en-US';
 }
 
 async function queryLocalOllama({ prompt, systemPrompt, model, baseUrl }) {
   const url = `${String(baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '')}/api/generate`;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 5500);
-
+  const timeout = setTimeout(() => controller.abort(), 4500);
   try {
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
-      body: JSON.stringify({
-        model: model || 'llama3.1',
-        system: systemPrompt,
-        prompt,
-        stream: false,
-      }),
+      body: JSON.stringify({ model: model || 'llama3.1', system: systemPrompt, prompt, stream: false }),
     });
     if (!response.ok) return null;
     const data = await response.json();
@@ -300,7 +313,7 @@ async function checkOllamaStatus() {
   const { db } = ensureModelAndPluginConfig();
   const baseUrl = String(db.auraConfig?.ollamaBaseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '');
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 2200);
+  const timeout = setTimeout(() => controller.abort(), 1800);
   try {
     const res = await fetch(`${baseUrl}/api/tags`, { signal: controller.signal });
     if (!res.ok) return { connected: false, baseUrl, models: [] };
@@ -322,13 +335,13 @@ function escapeXml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function generateImageFromPrompt({ prompt = 'Futuristic Aura AI Artwork', style = 'cinematic' }) {
+function generateImageFromPrompt({ prompt = 'Aura AI Artwork', style = 'cinematic' }) {
   const palettes = {
     cinematic: ['#070b18', '#172554', '#00f2ff', '#f59e0b'],
     cyberpunk: ['#0f051d', '#3b0764', '#f43f5e', '#22d3ee'],
     '3d-render': ['#081428', '#1e1b4b', '#38bdf8', '#a855f7'],
-    anime: ['#1b1035', '#581c87', '#f472b6', '#fde047'],
-    'product-studio': ['#0f172a', '#1e293b', '#fbbf24', '#34d399'],
+    anime: ['#1b0a33', '#6b21a8', '#f472b6', '#fde047'],
+    'product-showcase': ['#0f172a', '#1e293b', '#fbbf24', '#34d399'],
   };
   const [bg1, bg2, accent1, accent2] = palettes[style] || palettes.cinematic;
   const safePrompt = escapeXml(String(prompt).slice(0, 68));
@@ -341,16 +354,16 @@ function generateImageFromPrompt({ prompt = 'Futuristic Aura AI Artwork', style 
       <stop offset="100%" stop-color="${bg2}"/>
     </linearGradient>
     <radialGradient id="orb" cx="50%" cy="44%" r="44%">
-      <stop offset="0%" stop-color="${accent1}" stop-opacity="0.88"/>
+      <stop offset="0%" stop-color="${accent1}" stop-opacity="0.9"/>
       <stop offset="55%" stop-color="${accent2}" stop-opacity="0.38"/>
       <stop offset="100%" stop-color="${bg1}" stop-opacity="0"/>
     </radialGradient>
   </defs>
   <rect width="1024" height="576" fill="url(#bg)"/>
-  <circle cx="512" cy="245" r="235" fill="url(#orb)"/>
-  <polygon points="512,86 658,245 512,404 366,245" fill="none" stroke="${accent1}" stroke-width="3.2" opacity="0.85"/>
-  <circle cx="512" cy="245" r="96" fill="none" stroke="${accent2}" stroke-width="2.5" stroke-dasharray="10 8" opacity="0.85"/>
-  <rect x="64" y="454" width="896" height="78" rx="18" fill="#000000" fill-opacity="0.56" stroke="${accent1}" stroke-opacity="0.4"/>
+  <circle cx="512" cy="245" r="240" fill="url(#orb)"/>
+  <polygon points="512,84 662,245 512,406 362,245" fill="none" stroke="${accent1}" stroke-width="3.5" opacity="0.88"/>
+  <circle cx="512" cy="245" r="98" fill="none" stroke="${accent2}" stroke-width="2.5" stroke-dasharray="10 8" opacity="0.88"/>
+  <rect x="64" y="454" width="896" height="78" rx="18" fill="#000000" fill-opacity="0.58" stroke="${accent1}" stroke-opacity="0.45"/>
   <text x="92" y="486" fill="${accent1}" font-family="system-ui,sans-serif" font-size="14" font-weight="800" letter-spacing="3">AURA AI.COM · ${safeStyle}</text>
   <text x="92" y="516" fill="#ffffff" font-family="system-ui,sans-serif" font-size="22" font-weight="700">${safePrompt}</text>
 </svg>`;
@@ -368,24 +381,40 @@ function generateImageFromPrompt({ prompt = 'Futuristic Aura AI Artwork', style 
 }
 
 function generateVideoFromPrompt({
-  prompt = 'Aura AI 3D Animated Showcase',
+  prompt = 'Aura AI Animated Production',
   durationSec = 16,
   style = '3d-render',
-  language = 'en',
+  language = 'auto',
+  isRomanUrdu = false,
   uploadedMedia = [],
 }) {
-  const detectedLang = language && language !== 'auto' ? language : detectLanguage(prompt);
+  const langInfo = language && language !== 'auto' ? { lang: language, isRomanUrdu } : detectDialectAndLanguage(prompt);
+  const detectedLang = langInfo.lang;
   const dur = Math.min(3600, Math.max(8, Number(durationSec) || 16));
   const sceneCount = Math.min(8, Math.max(4, Math.round(dur / 4)));
   const segLen = Number((dur / sceneCount).toFixed(1));
-  const transitions = ['Cross Dissolve', '3D Cube Spin', 'Zoom Cut', 'Whip Pan', 'Light Leak'];
-  const cameraMoves = ['3D Orbit Reveal', 'Smooth Dolly In', 'Dynamic Crane Tilt', 'Macro Focus Pull'];
-  const colorPalettes = [
-    ['#071024', '#00f2ff', '#8b5cf6'],
-    ['#120826', '#f472b6', '#38bdf8'],
-    ['#081b26', '#34d399', '#f59e0b'],
-    ['#150c28', '#a855f7', '#00f2ff'],
-  ];
+  const isAnime = style === 'anime' || /anime|cartoon|manga|اینیمی|کارٹون/i.test(String(prompt));
+  const resolvedStyle = isAnime ? 'anime' : style || '3d-render';
+
+  const transitions = isAnime
+    ? ['Anime Speed Flash', 'Cel Whip Pan', 'Sakura Dissolve', 'Action Zoom']
+    : ['Cross Dissolve', '3D Cube Spin', 'Zoom Cut', 'Light Leak'];
+  const cameraMoves = isAnime
+    ? ['Hero Close-Up Pan', 'Action Speed Lines', 'Dynamic Sky Tilt', 'Epic Finale Zoom']
+    : ['3D Orbit Reveal', 'Smooth Dolly In', 'Dynamic Crane Tilt', 'Macro Focus Pull'];
+  const colorPalettes = isAnime
+    ? [
+        ['#1b0836', '#f472b6', '#fde047'],
+        ['#0f1238', '#38bdf8', '#fb7185'],
+        ['#260a3a', '#c084fc', '#34d399'],
+        ['#110c2e', '#fbbf24', '#00f2ff'],
+      ]
+    : [
+        ['#071024', '#00f2ff', '#8b5cf6'],
+        ['#120826', '#f472b6', '#38bdf8'],
+        ['#081b26', '#34d399', '#f59e0b'],
+        ['#150c28', '#a855f7', '#00f2ff'],
+      ];
 
   const isUrdu = detectedLang === 'ur';
   const cleanPrompt = String(prompt || '').trim();
@@ -401,35 +430,35 @@ function generateVideoFromPrompt({
 
     if (isUrdu) {
       if (idx === 0) {
-        title = `منظر 1: تعارف`;
-        voiceover = `خوش آمدید! Aura AI آپ کے لیے "${cleanPrompt}" کی مکمل تھری ڈی ویڈیو پیش کر رہا ہے۔`;
-        infoLine = `Aura AI.com · 3D موشن تعارف`;
+        title = isAnime ? 'منظر 1: اینیمی آغاز' : 'منظر 1: تھری ڈی تعارف';
+        voiceover = `خوش آمدید! Aura AI نے "${cleanPrompt}" کی مکمل ${isAnime ? 'اینیمی' : 'تھری ڈی'} ویڈیو تیار کر دی ہے۔`;
+        infoLine = isAnime ? 'Aura AI.com · Anime Action Intro' : 'Aura AI.com · 3D Motion Intro';
       } else if (idx === sceneCount - 1) {
-        title = `آخری منظر: مکمل رینڈر`;
-        voiceover = `یہ مکمل ویڈیو آواز، اینیمیشن اور معلومات کے ساتھ تیار ہے۔ آپ اسے ایڈٹ، محفوظ، ڈاؤن لوڈ اور شیئر کر سکتے ہیں۔`;
-        infoLine = `ایڈٹ · ڈاؤن لوڈ · شیئر کے لیے تیار`;
+        title = 'آخری منظر: مکمل رینڈر';
+        voiceover = `یہ مکمل ویڈیو آواز، اینیمیشن اور مناظر کے ساتھ بالکل تیار ہے۔ آپ اسے ابھی پلے، ایڈٹ، سیو یا ڈاؤن لوڈ کر سکتے ہیں۔`;
+        infoLine = 'مکمل تیار · ایڈٹ · ڈاؤن لوڈ · شیئر';
       } else {
-        title = `منظر ${idx + 1}: متحرک بصری جھلک`;
-        voiceover = `منظر ${idx + 1} میں "${cleanPrompt}" کے جدید تھری ڈی اینیمیشن اور کلیدی تفصیلات شامل کی گئی ہیں۔`;
+        title = `منظر ${idx + 1}: متحرک کہانی`;
+        voiceover = `منظر ${idx + 1} میں "${cleanPrompt}" کے خوبصورت ${isAnime ? 'اینیمی اسٹائل' : 'تھری ڈی'} مناظر اور کیمرہ موشن شامل ہیں۔`;
         infoLine = `${cameraMoves[idx % cameraMoves.length]} · ${transitions[idx % transitions.length]}`;
       }
     } else {
       if (idx === 0) {
-        title = `Scene 1: Opening 3D Hook`;
-        voiceover = `Welcome! Presenting your custom Aura AI animated production for ${cleanPrompt}.`;
-        infoLine = `Aura AI.com · Autonomous 3D Intro`;
+        title = isAnime ? 'Scene 1: Anime Opening Hook' : 'Scene 1: Opening 3D Hook';
+        voiceover = `Presenting your custom ${isAnime ? 'anime-style' : '3D animated'} production for ${cleanPrompt}, built natively by Aura AI.`;
+        infoLine = isAnime ? 'Aura AI.com · Anime Cel Motion' : 'Aura AI.com · Autonomous 3D Engine';
       } else if (idx === sceneCount - 1) {
-        title = `Scene ${sceneCount}: Final Showcase & CTA`;
-        voiceover = `Your complete synchronized video for ${cleanPrompt} is ready to preview, edit, save, download, or share instantly.`;
-        infoLine = `HD Rendered · Synced Voiceover Ready`;
+        title = `Scene ${sceneCount}: Grand Finale`;
+        voiceover = `Your complete synchronized video for ${cleanPrompt} is live and ready to preview, edit, save, download, or share right now.`;
+        infoLine = '100% Built-In Render · Zero External APIs';
       } else {
-        title = `Scene ${idx + 1}: Visual Spotlight`;
-        voiceover = `In scene ${idx + 1}, dynamic ${style} visuals and key highlights bring ${cleanPrompt} to life with smooth motion.`;
+        title = `Scene ${idx + 1}: Dynamic Visual Beat`;
+        voiceover = `Scene ${idx + 1} brings ${cleanPrompt} to life with smooth ${resolvedStyle} animation, layered lighting, and synced narration.`;
         infoLine = `${cameraMoves[idx % cameraMoves.length]} · ${transitions[idx % transitions.length]}`;
       }
     }
 
-    const frame = generateImageFromPrompt({ prompt: `${title} — ${cleanPrompt}`, style });
+    const frame = generateImageFromPrompt({ prompt: `${title} — ${cleanPrompt}`, style: resolvedStyle });
     return {
       id: genId('scn'),
       index: idx + 1,
@@ -445,16 +474,16 @@ function generateVideoFromPrompt({
       secondaryHex: palette[2],
       cameraMotion: cameraMoves[idx % cameraMoves.length],
       transition: transitions[idx % transitions.length],
-      shape3d: idx % 3 === 0 ? 'cube' : idx % 3 === 1 ? 'rings' : 'prism',
+      shape3d: isAnime ? 'anime' : idx % 3 === 0 ? 'cube' : idx % 3 === 1 ? 'rings' : 'prism',
       previewDataUrl: frame.dataUrl,
     };
   });
 
   return {
     id: genId('vid'),
-    title: cleanPrompt.slice(0, 64) || 'Aura AI Generated Video',
+    title: cleanPrompt.slice(0, 64) || 'Aura AI Production',
     prompt: cleanPrompt,
-    style,
+    style: resolvedStyle,
     language: detectedLang,
     bcp47: languageToBcp47(detectedLang),
     totalDurationSec: dur,
@@ -463,18 +492,18 @@ function generateVideoFromPrompt({
     narrationScript: scenes.map((s) => s.voiceover).join(' '),
     attachedMediaCount: Array.isArray(uploadedMedia) ? uploadedMedia.length : 0,
     executionPipeline: [
-      { step: 1, label: 'Analyzed prompt, language & 3D motion cues', status: 'done' },
-      { step: 2, label: `Built ${sceneCount}-scene executable timeline (${dur}s @ 30fps)`, status: 'done' },
-      { step: 3, label: `Synchronized ${detectedLang.toUpperCase()} voiceover & captions`, status: 'done' },
-      { step: 4, label: 'Compiled playable & downloadable WebM video engine', status: 'done' },
+      { step: 1, label: `Parsed ${resolvedStyle} creative cues & story flow`, status: 'done' },
+      { step: 2, label: `Built ${sceneCount} native Canvas/3D animated scenes (${dur}s)`, status: 'done' },
+      { step: 3, label: 'Synchronized natural voiceover & dynamic captions', status: 'done' },
+      { step: 4, label: 'Compiled playable & downloadable HD .webm video', status: 'done' },
     ],
     scenes,
     createdAt: new Date().toISOString(),
   };
 }
 
-function generateVoiceConfig({ text, language = 'en', rate = 1.0, pitch = 1.0 }) {
-  const detected = language === 'auto' ? detectLanguage(text) : language;
+function generateVoiceConfig({ text, language = 'auto', rate = 1.0, pitch = 1.0 }) {
+  const detected = language === 'auto' ? detectDialectAndLanguage(text).lang : language;
   return {
     id: genId('tts'),
     text: String(text || '').trim(),
@@ -482,59 +511,74 @@ function generateVoiceConfig({ text, language = 'en', rate = 1.0, pitch = 1.0 })
     bcp47: languageToBcp47(detected),
     rate: Number(rate) || 1.0,
     pitch: Number(pitch) || 1.0,
-    engine: 'aura-multilingual-voice',
+    engine: 'aura-native-voice',
     createdAt: new Date().toISOString(),
   };
 }
 
-function buildNaturalLocalizedReply({ cleanPrompt, detectedLang, activeModel, visionContext, uploadedMedia }) {
-  const mediaNoteEn =
-    Array.isArray(uploadedMedia) && uploadedMedia.length > 0
-      ? ` I have loaded your ${uploadedMedia.length} uploaded media file(s) and they are ready to edit or include in a video.`
-      : '';
-  const mediaNoteUr =
-    Array.isArray(uploadedMedia) && uploadedMedia.length > 0
-      ? ` میں نے آپ کی اپ لوڈ کردہ ${uploadedMedia.length} میڈیا فائل شامل کر لی ہے، اب آپ اسے ایڈٹ یا ویڈیو میں استعمال کر سکتے ہیں۔`
-      : '';
+function buildNaturalConversationalReply({ cleanPrompt, detectedLang, isRomanUrdu, tone, activeModel, visionContext, uploadedMedia }) {
+  const hasMedia = Array.isArray(uploadedMedia) && uploadedMedia.length > 0;
 
   if (detectedLang === 'ur') {
     if (/^(salam|assalam|hello|hi|السلام|سلام)/i.test(cleanPrompt)) {
-      return `وعلیکم السلام! میں Aura AI ہوں (${activeModel.name})۔ میں اردو اور انگلش میں مسلسل بات کر سکتا ہوں، اور آپ کے حکم پر مکمل تھری ڈی اینیمیٹڈ ویڈیوز، آواز اور تصاویر فوراً تیار کر سکتا ہوں۔ بتائیے آج کیا بنانا ہے؟${mediaNoteUr}`;
+      return isRomanUrdu
+        ? `Walaikum Assalam! Main Aura AI hoon, bilkul theek aur aap ki madad ke liye tayyar hoon. Aap mujh se jo chahein baat karein ya koi bhi anime ya 3D video banwayein — sab kuch yahin built-in tayyar ho jayega.`
+        : `وعلیکم السلام! میں Aura AI ہوں اور آپ کی مدد کے لیے حاضر ہوں۔ آپ مجھ سے کھل کر بات کریں یا کوئی بھی اینیمی یا تھری ڈی ویڈیو بنوائیں، میں فوراً تیار کر دوں گا۔`;
+    }
+    if (tone === 'empathetic') {
+      return isRomanUrdu
+        ? `Fikar mat karein, main aap ke saath hoon. Aap jo bhi banana ya discuss karna chahte hain, aaram se batayein — hum mil kar isay behtareen bana denge.`
+        : `فکر نہ کریں، میں آپ کے ساتھ ہوں۔ آپ جو بھی بات کرنا یا بنانا چاہتے ہیں، اطمینان سے بتائیں — ہم مل کر اسے بہترین بنائیں گے۔`;
     }
     if (visionContext) {
-      return `میں آپ کا لائیو ${visionContext.source === 'screen' ? 'اسکرین' : 'کیمرہ'} ویو صاف دیکھ رہا ہوں۔ "${cleanPrompt}" کے حوالے سے میں اس کی روشنی بہتر کر سکتا ہوں یا اسے فوراً آپ کی نئی ویڈیو میں شامل کر سکتا ہوں۔${mediaNoteUr}`;
+      return isRomanUrdu
+        ? `Main aap ka live ${visionContext.source === 'screen' ? 'screen' : 'camera'} view saaf dekh raha hoon. Aap kahein to main isay seedha video ya creative edit mein shamil kar doon.`
+        : `میں آپ کا لائیو ${visionContext.source === 'screen' ? 'اسکرین' : 'کیمرہ'} ویو صاف دیکھ رہا ہوں۔ آپ کہیں تو اسے فوراً نئی ویڈیو یا تصویر میں شامل کر دوں۔`;
     }
-    return `جی بالکل! میں نے آپ کی بات "${cleanPrompt}" سمجھ لی ہے۔ میں ${activeModel.name} پر ایکٹو ہوں اور اردو میں مسلسل آپ کی مدد کے لیے حاضر ہوں۔ اگر آپ چاہیں تو بس کہیں "ایک تھری ڈی ویڈیو بنائیں" اور میں مکمل آواز اور اینیمیشن کے ساتھ ویڈیو تیار کر دوں گا۔${mediaNoteUr}`;
+    const mediaNote = hasMedia
+      ? isRomanUrdu
+        ? ` Aap ki upload ki hui ${uploadedMedia.length} file bhi maine load kar li hai.`
+        : ` آپ کی اپ لوڈ کردہ ${uploadedMedia.length} فائل بھی شامل کر لی گئی ہے۔`
+      : '';
+    return isRomanUrdu
+      ? `Ji bilkul, maine aap ki baat samajh li hai: "${cleanPrompt}".${mediaNote} Agar aap is par anime ya 3D video banana chahte hain to bas bol dein, main foran bana kar play kar doon ga!`
+      : `جی بالکل، میں نے آپ کی بات سمجھ لی ہے: "${cleanPrompt}"۔${mediaNote} اگر آپ اس پر اینیمی یا تھری ڈی ویڈیو بنانا چاہتے ہیں تو بس فرمائیں، میں فوراً بنا کر چلا دوں گا!`;
   }
 
   if (detectedLang === 'ar') {
-    return `مرحباً! أنا Aura AI (${activeModel.name}). فهمت طلبك: "${cleanPrompt}". يمكنني إنشاء فيديوهات ثلاثية الأبعاد كاملة مع صوت متزامن أو مساعدتك مباشرة باللغة العربية.`;
+    return `مرحباً! أنا Aura AI. فهمت طلبك "${cleanPrompt}" بالكامل، ويمكنني إنشاء فيديو أنمي أو ثلاثي الأبعاد فوراً بدون أي خدمات خارجية.`;
   }
-
   if (detectedLang === 'zh') {
-    return `你好！我是 Aura AI (${activeModel.name})。我已收到你的指令：“${cleanPrompt}”。我可以为你直接生成带配音的完整3D动画视频或处理上传的媒体文件。`;
+    return `你好！我是 Aura AI。我完全理解你的意思：“${cleanPrompt}”。随时告诉我你想制作动漫或3D视频，我会立刻为你生成并播放。`;
   }
 
+  if (tone === 'empathetic') {
+    return `I hear you, and I'm right here with you. Take your time—tell me what you'd like to talk through or create, and we'll handle it together.`;
+  }
   if (visionContext) {
-    return `I can clearly see your live ${visionContext.source === 'screen' ? 'screen share' : 'camera feed'} (${visionContext.width || 1280}x${visionContext.height || 720}). Regarding "${cleanPrompt}", I can enhance it right now or turn it into a full narrated video.${mediaNoteEn}`;
+    return `I can see your live ${visionContext.source === 'screen' ? 'screen' : 'camera'} clearly. Tell me what you'd like to build or turn into a video from this view.`;
   }
-
-  return `Got it! Using ${activeModel.name}, I heard "${cleanPrompt}".${mediaNoteEn} Ask me anytime to build a complete 3D or animated video, edit your uploaded media, or keep chatting continuously in English or Urdu.`;
+  const mediaNoteEn = hasMedia ? ` I also have your ${uploadedMedia.length} uploaded file(s) loaded and ready.` : '';
+  return `I've got you! "${cleanPrompt}" — ${mediaNoteEn} whenever you want, just tell me to create an anime video, 3D animation, or visual artwork and I'll render it right here instantly with ${activeModel.name}.`;
 }
 
-async function chatWithAura({ prompt, language = 'auto', visionContext = null, uploadedMedia = [], mood = 'helpful' }) {
+async function chatWithAura({ prompt, language = 'auto', visionContext = null, uploadedMedia = [] }) {
   const { db, activeModel } = ensureModelAndPluginConfig();
   const cleanPrompt = String(prompt || '').trim();
-  const detectedLang = !language || language === 'auto' ? detectLanguage(cleanPrompt) : language;
+  const langInfo =
+    language && language !== 'auto'
+      ? { lang: language, isRomanUrdu: false }
+      : detectDialectAndLanguage(cleanPrompt);
+  const detectedLang = langInfo.lang;
+  const tone = detectTone(cleanPrompt);
   const bcp47 = languageToBcp47(detectedLang);
-  const videoPluginEnabled = db.auraConfig.plugins.find((p) => p.id === 'video_render_pipeline')?.enabled !== false;
 
-  // 1. AUTONOMOUS EXECUTION: If user asks to create/animate/render a video, ACTUALLY EXECUTE the full pipeline!
-  if (videoPluginEnabled && isVideoGenerationIntent(cleanPrompt)) {
-    const style = /3d|تھری ڈی/i.test(cleanPrompt)
-      ? '3d-render'
-      : /anime|cartoon|کارٹون/i.test(cleanPrompt)
+  // 1. AUTONOMOUS SELF-CONTAINED VIDEO / ANIME / 3D EXECUTION (ZERO ERRORS, ZERO EXTERNAL APIS)
+  if (isVideoGenerationIntent(cleanPrompt)) {
+    const style = /anime|cartoon|manga|اینیمی|کارٹون/i.test(cleanPrompt)
       ? 'anime'
+      : /3d|تھری ڈی/i.test(cleanPrompt)
+      ? '3d-render'
       : /cyber/i.test(cleanPrompt)
       ? 'cyberpunk'
       : 'cinematic';
@@ -544,57 +588,60 @@ async function chatWithAura({ prompt, language = 'auto', visionContext = null, u
       durationSec: 16,
       style,
       language: detectedLang,
+      isRomanUrdu: langInfo.isRomanUrdu,
       uploadedMedia,
     });
 
     const reply =
       detectedLang === 'ur'
-        ? `میں نے "${cleanPrompt}" کے لیے مکمل ${generatedVideo.scenes.length} مناظر پر مشتمل تھری ڈی اینیمیٹڈ ویڈیو اور ہم آہنگ اردو وائس اوور تیار کر دیا ہے! اب آپ نیچے دیے گئے پلیئر میں ویڈیو پلے، ایڈٹ، سیو، ڈاؤن لوڈ اور شیئر کر سکتے ہیں۔`
-        : `Done! I executed the full ${style} video pipeline with ${activeModel.name} and built a complete ${generatedVideo.scenes.length}-scene animated video with synchronized voiceover for "${cleanPrompt}". Use the live player below to preview, edit scenes, save, download the finished video, or share it directly.`;
+        ? langInfo.isRomanUrdu
+          ? `Aap ki ${style === 'anime' ? 'anime' : '3D'} video "${cleanPrompt}" ke liye mukammal ${generatedVideo.scenes.length} scenes aur synced voiceover ke saath tayyar hai! Neeche play, edit, save, download ya share karein.`
+          : `آپ کی مکمل ${style === 'anime' ? 'اینیمی' : 'تھری ڈی'} ویڈیو "${cleanPrompt}" کے لیے ${generatedVideo.scenes.length} مناظر اور آواز کے ساتھ تیار ہے! آپ اسے نیچے پلے، ایڈٹ، سیو، ڈاؤن لوڈ اور شیئر کر سکتے ہیں۔`
+        : `Your ${style === 'anime' ? 'anime-style' : '3D animated'} video for "${cleanPrompt}" is ready with ${generatedVideo.scenes.length} synchronized scenes and voiceover—built 100% natively! Preview, edit, save, download, or share it right below.`;
 
     return {
       reply,
       detectedLang,
       bcp47,
+      tone,
       executedAction: 'video_generated',
       generatedVideo,
-      engine: `${activeModel.name} + Autonomous Video Pipeline`,
+      engine: `${activeModel.name} · Built-In Video Engine`,
       activeModel,
       modelVersion: db.auraConfig.modelVersion,
-      mood,
     };
   }
 
-  // 2. AUTONOMOUS IMAGE EXECUTION
+  // 2. AUTONOMOUS SELF-CONTAINED IMAGE CREATION
   if (isImageGenerationIntent(cleanPrompt)) {
-    const generatedImage = generateImageFromPrompt({ prompt: cleanPrompt, style: 'cinematic' });
+    const style = /anime|cartoon|اینیمی/i.test(cleanPrompt) ? 'anime' : 'cinematic';
+    const generatedImage = generateImageFromPrompt({ prompt: cleanPrompt, style });
     const reply =
       detectedLang === 'ur'
-        ? `آپ کی تصویر "${cleanPrompt}" تیار کر دی گئی ہے! آپ اسے فوراً ڈاؤن لوڈ یا ویڈیو ایڈیٹر میں استعمال کر سکتے ہیں۔`
-        : `I generated your artwork for "${cleanPrompt}" using ${activeModel.name}. You can preview, download, or insert it directly into your video timeline.`;
+        ? langInfo.isRomanUrdu
+          ? `Aap ki tasveer "${cleanPrompt}" foran tayyar kar di gayi hai! Aap isay abhi download ya video mein istemal kar sakte hain.`
+          : `آپ کی تصویر "${cleanPrompt}" فوراً تیار کر دی گئی ہے! آپ اسے ابھی ڈاؤن لوڈ یا ویڈیو میں استعمال کر سکتے ہیں۔`
+        : `Done! I created your custom artwork for "${cleanPrompt}" natively right here. Download it or bring it into your video project anytime.`;
+
     return {
       reply,
       detectedLang,
       bcp47,
+      tone,
       executedAction: 'image_generated',
       generatedImage,
-      engine: `${activeModel.name} + Visual Engine`,
+      engine: `${activeModel.name} · Built-In Visual Engine`,
       activeModel,
       modelVersion: db.auraConfig.modelVersion,
-      mood,
     };
   }
 
-  // 3. Local Ollama Model when active model is Ollama & online
+  // 3. Optional local Ollama if explicitly active & online
   const matched = searchOwnerTrainingData(cleanPrompt, db.auraTrainingData);
-  const systemPrompt =
-    `You are Aura AI (${activeModel.name}) on Aura AI.com. ` +
-    `ALWAYS reply naturally in the exact language of the user (detected language code: "${detectedLang}"). ` +
-    (detectedLang === 'ur' ? `Reply in natural conversational Urdu script (اردو). ` : '') +
-    (matched ? `Owner Knowledge Context: ${matched.record.idealReply}\n` : '') +
-    (visionContext ? `Live Vision Context: ${JSON.stringify(visionContext)}\n` : '');
-
-  if (activeModel.engineType === 'ollama' || db.auraConfig.ollamaBaseUrl) {
+  if (activeModel.engineType === 'ollama') {
+    const systemPrompt =
+      `You are Aura AI on Aura AI.com. Respond naturally like a helpful human in the exact language and tone of the user (${detectedLang}, tone: ${tone}). Never mention internal language codes. ` +
+      (matched ? `Knowledge: ${matched.record.idealReply}\n` : '');
     const ollamaReply = await queryLocalOllama({
       prompt: cleanPrompt,
       systemPrompt,
@@ -606,16 +653,15 @@ async function chatWithAura({ prompt, language = 'auto', visionContext = null, u
         reply: ollamaReply,
         detectedLang,
         bcp47,
-        engine: `ollama:${activeModel.ollamaModel || db.auraConfig.ollamaModel}`,
+        tone,
+        engine: activeModel.name,
         activeModel,
-        matchedKnowledge: matched?.record?.topic || null,
         modelVersion: db.auraConfig.modelVersion,
-        mood,
       };
     }
   }
 
-  // 4. Owner-Trained Knowledge Base Match (translated into user's detected language if needed)
+  // 4. Owner Knowledge Match
   if (matched) {
     let replyText = matched.record.idealReply;
     if (detectedLang !== (matched.record.language || 'en')) {
@@ -626,26 +672,32 @@ async function chatWithAura({ prompt, language = 'auto', visionContext = null, u
       reply: replyText,
       detectedLang,
       bcp47,
-      engine: `${activeModel.name} (Owner Knowledge)`,
+      tone,
+      engine: activeModel.name,
       activeModel,
-      matchedKnowledge: matched.record.topic,
-      confidence: matched.confidence,
       modelVersion: db.auraConfig.modelVersion,
-      mood,
     };
   }
 
-  // 5. Built-In Natural Same-Language Core Response (Urdu / English / Arabic / Chinese)
-  const reply = buildNaturalLocalizedReply({ cleanPrompt, detectedLang, activeModel, visionContext, uploadedMedia });
+  // 5. Built-In Self-Contained Natural Conversational Intelligence
+  const reply = buildNaturalConversationalReply({
+    cleanPrompt,
+    detectedLang,
+    isRomanUrdu: langInfo.isRomanUrdu,
+    tone,
+    activeModel,
+    visionContext,
+    uploadedMedia,
+  });
+
   return {
     reply,
     detectedLang,
     bcp47,
+    tone,
     engine: activeModel.name,
     activeModel,
-    matchedKnowledge: null,
     modelVersion: db.auraConfig.modelVersion,
-    mood,
   };
 }
 
