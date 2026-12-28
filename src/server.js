@@ -1,4 +1,6 @@
 require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
 const http = require('http');
 const express = require('express');
 const cors = require('cors');
@@ -39,6 +41,7 @@ const auraEcosystemRoutes = require('./routes/auraEcosystem.routes');
 const whatsappRoutes = require('./routes/whatsapp.routes');
 const adsenseRoutes = require('./routes/adsense.routes');
 const fiatEscrowRoutes = require('./routes/fiatEscrow.routes');
+const { auraStudioRouter, hydrateAuraStudioStore, bindAuraStudioSocket } = require('./auraStudio');
 const { startAuraQueueWorker } = require('./services/auraJobQueue');
 
 const { errorHandler, notFound } = require('./middleware/error.middleware');
@@ -51,7 +54,7 @@ app.set('trust proxy', 1);
 
 const allowedOrigins = getAllowedOrigins();
 
-app.use(helmet());
+app.use(helmet({ contentSecurityPolicy: false, crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(
   cors({
     origin: allowedOrigins.length ? allowedOrigins : true,
@@ -109,17 +112,30 @@ app.use('/api/whatsapp', authLimiter, whatsappRoutes);
 app.use('/api/admin/adsense', authLimiter, adsenseRoutes);
 app.use('/api/adsense', authLimiter, adsenseRoutes);
 app.use('/api/fiat-trade', authLimiter, fiatEscrowRoutes);
+app.use('/api/aura-studio', authLimiter, auraStudioRouter);
+
+// Serve live Aura Studio PWA (Free CapCut-Style Video/3D Studio, Aura AI & Master RBAC) at /aura-studio/
+const auraStudioPublicDir = path.join(__dirname, '..', 'public', 'aura-studio');
+if (fs.existsSync(auraStudioPublicDir)) {
+  app.get('/aura-studio', (req, res) => res.redirect(301, '/aura-studio/'));
+  app.use('/aura-studio', express.static(auraStudioPublicDir));
+  app.get('/aura-studio/*', (req, res) => {
+    res.sendFile(path.join(auraStudioPublicDir, 'index.html'));
+  });
+}
 
 app.use(notFound);
 app.use(errorHandler);
 
 const httpServer = http.createServer(app);
-initRealtime(httpServer);
+const io = initRealtime(httpServer);
+bindAuraStudioSocket(io);
 
 const PORT = process.env.PORT || 5000;
 httpServer.listen(PORT, () => {
   console.log(`Delicious Sheri API + realtime running on port ${PORT}`);
   startAuraQueueWorker();
+  void hydrateAuraStudioStore();
 });
 
 module.exports = app;

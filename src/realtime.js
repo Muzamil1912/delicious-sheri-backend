@@ -15,6 +15,7 @@
 // ---------------------------------------------------------------------------
 
 const { Server } = require('socket.io');
+const jwt = require('jsonwebtoken');
 
 let io = null;
 
@@ -27,6 +28,7 @@ function getAllowedOrigins() {
     process.env.CUSTOMER_URL,
     process.env.ADMIN_URL,
     process.env.RIDER_URL,
+    'https://delicious-sheri-backend.onrender.com',
     'https://nova-coin-d74c9.web.app',
     'https://nova-coin-d74c9.firebaseapp.com',
     'https://delicious-sheri.web.app',
@@ -64,6 +66,25 @@ function initRealtime(httpServer) {
     });
     socket.on('join:partner', (vendorId) => { if (vendorId) socket.join(`partner:${vendorId}`); });
     socket.on('join:agent', (sessionId) => { if (sessionId) socket.join(`agent:${sessionId}`); });
+
+    // Aura Studio Platform — Isolated Master Owner Guardian & Real-Time Translation Rooms
+    socket.on('auth:join', ({ token } = {}) => {
+      if (!token) return;
+      try {
+        const secret = process.env.JWT_SECRET || 'aura_studio_dev_jwt_secret_change_in_prod_2026';
+        const decoded = jwt.verify(token, secret);
+        socket.join(`user:${decoded.sub}`);
+        if (decoded.role === 'owner') {
+          socket.join('owner:guardian');
+        }
+        socket.emit('auth:joined', { userId: decoded.sub, role: decoded.role });
+      } catch {
+        // Ignore invalid socket token
+      }
+    });
+    socket.on('bridge:join', ({ sessionId = 'live-storefront' } = {}) => {
+      socket.join(`translate:${sessionId}`);
+    });
     socket.on('join:support', async ({ threadId, accessKey } = {}) => {
       if (!threadId) return;
       try {
