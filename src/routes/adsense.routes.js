@@ -1,7 +1,11 @@
 const router = require('express').Router();
 const prisma = require('../utils/db');
 const { requireAdmin } = require('../middleware/adminAuth.middleware');
-const { getAdSenseConfigStatus, getAdSenseReport } = require('../services/adsenseAnalytics');
+const {
+  getAdSenseConfigStatus,
+  saveAdSenseSettings,
+  getAdSenseReport,
+} = require('../services/adsenseAnalytics');
 
 async function buildUnifiedAdAnalytics({ range = 'LAST_7_DAYS', includeGoogleReport = true } = {}) {
   const [ads, cfg] = await Promise.all([
@@ -12,13 +16,17 @@ async function buildUnifiedAdAnalytics({ range = 'LAST_7_DAYS', includeGoogleRep
   const adNetworksConfig =
     cfg?.adNetworksConfig && typeof cfg.adNetworksConfig === 'object' ? cfg.adNetworksConfig : {};
 
+  const configStatus = await getAdSenseConfigStatus(adNetworksConfig);
+
   let googleReport = null;
   let googleError = null;
+  let googleErrorCode = null;
   if (includeGoogleReport) {
     try {
       googleReport = await getAdSenseReport({ range });
     } catch (err) {
       googleError = err.message || 'Unable to load Google AdSense API report.';
+      googleErrorCode = err.errorCode || 'ADSENSE_API_ERROR';
     }
   }
 
@@ -95,26 +103,40 @@ async function buildUnifiedAdAnalytics({ range = 'LAST_7_DAYS', includeGoogleRep
   const googleEarningsUsd = Number(googleReport?.summary?.estimatedEarningsUsd || 0);
   const googleImpressions = Number(googleReport?.summary?.impressions || 0);
   const googleClicks = Number(googleReport?.summary?.clicks || 0);
+  const googlePageViews = Number(googleReport?.summary?.pageViews || 0);
 
   return {
     ok: true,
     range,
     googleAdSense: {
-      status: getAdSenseConfigStatus(),
+      status: configStatus,
       report: googleReport,
       error: googleError,
+      errorCode: googleErrorCode,
     },
+    // Safe settings payload — never includes raw refresh tokens or client secrets.
     settings: {
-      adsenseClientId: adNetworksConfig.adsenseClientId || 'ca-pub-3832602020908549',
-      adsenseDefaultSlotId: adNetworksConfig.adsenseDefaultSlotId || '',
+      adsenseClientId: configStatus.publisherId,
+      publisherId: configStatus.publisherId,
+      adsenseDefaultSlotId: String(adNetworksConfig.adsenseDefaultSlotId || '').trim(),
       adsenseAutoAdsEnabled: adNetworksConfig.adsenseAutoAdsEnabled !== false,
-      thirdPartyNetworks: Array.isArray(adNetworksConfig.thirdPartyNetworks) ? adNetworksConfig.thirdPartyNetworks : [],
+      oauthClientId: configStatus.oauthClientId,
+      hasClientSecret: configStatus.hasClientSecret,
+      hasRefreshToken: configStatus.hasRefreshToken,
+      maskedClientSecret: configStatus.maskedClientSecret,
+      maskedRefreshToken: configStatus.maskedRefreshToken,
+      credentialSources: configStatus.credentialSources,
+      thirdPartyNetworks: Array.isArray(adNetworksConfig.thirdPartyNetworks)
+        ? adNetworksConfig.thirdPartyNetworks
+        : [],
+      updatedAt: configStatus.updatedAt,
     },
     totals: {
       activeAdsCount: adBreakdown.filter((a) => a.isActive).length,
       totalAdsCount: adBreakdown.length,
       trackedImpressions: totalTrackedImpressions,
       trackedClicks: totalTrackedClicks,
+      googlePageViews,
       combinedImpressions: totalTrackedImpressions + googleImpressions,
       combinedClicks: totalTrackedClicks + googleClicks,
       trackedEstimatedUsd: Number(totalEstimatedThirdPartyUsd.toFixed(4)),
@@ -135,7 +157,7 @@ router.get('/public-summary', async (req, res) => {
     return res.json({
       ok: true,
       publisherId: data.settings.adsenseClientId,
-      googleConnected: Boolean(data.googleAdSense?.report?.configured),
+      googleConnected: Boolean(data.googleAdSense?.report?.configured && !data.googleAdSense?.error),
       totals: data.totals,
       byNetwork: data.byNetwork,
       byPlacement: data.byPlacement,
@@ -160,31 +182,102 @@ router.get('/public-summary', async (req, res) => {
   }
 });
 
-// Admin-only routes below
+// Admin-only routes below — strictly guarded by admin JWT authentication middleware.
 router.use(requireAdmin);
 
-router.get('/status', (req, res) => {
-  return res.json({
-    ok: true,
-    ...getAdSenseConfigStatus(),
-  });
+router.get('/status', async (req, res) => {
+  try {
+    const status = await getAdSenseConfigStatus();
+    return res.json({
+      ok: true,
+      ...status,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || 'Unable to check AdSense status.' });
+  }
 });
 
-router.get('/report', async (req, res) => {
+// Retrieve non-sensitive AdSense settings and masked credential status
+router.get('/settings', async (req, res) => {
+  try {
+    const cfg = await prisma.novaConfig.findUnique({ where: { key: 'main' } });
+    const adNetworksConfig =
+      cfg?.adNetworksConfig && typeof cfg.adNetworksConfig === 'object' ? cfg.adNetworksConfig : {};
+    const status = await getAdSenseConfigStatus(adNetworksConfig);
+    return res.json({
+      ok: true,
+      settings: {
+        adsenseClientId: status.publisherId,
+        publisherId: status.publisherId,
+        adsenseDefaultSlotId: String(adNetworksConfig.adsenseDefaultSlotId || '').trim(),
+        adsenseAutoAdsEnabled: adNetworksConfig.adsenseAutoAdsEnabled !== false,
+        oauthClientId: status.oauthClientId,
+        hasClientSecret: status.hasClientSecret,
+        hasRefreshToken: status.hasRefreshToken,
+        maskedClientSecret: status.maskedClientSecret,
+        maskedRefreshToken: status.maskedRefreshToken,
+        credentialSources: status.credentialSources,
+        thirdPartyNetworks: Array.isArray(adNetworksConfig.thirdPartyNetworks)
+          ? adNetworksConfig.thirdPartyNetworks
+          : [],
+        updatedAt: status.updatedAt,
+      },
+      status,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || 'Failed to load AdSense settings.' });
+  }
+});
+
+// Shared handler for both POST /api/admin/adsense/settings and PUT /api/admin/adsense/settings
+async function handleSaveSettings(req, res) {
+  try {
+    const result = await saveAdSenseSettings(req.body || {});
+    return res.json({
+      ok: true,
+      message: 'Google AdSense settings and OAuth credentials saved securely.',
+      settings: result.settings,
+      status: result.status,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      error: err.message || 'Failed to save Google AdSense settings.',
+    });
+  }
+}
+
+router.post('/settings', handleSaveSettings);
+router.put('/settings', handleSaveSettings);
+
+// Shared handler for GET /api/admin/adsense/stats and GET /api/admin/adsense/report
+async function handleGetStats(req, res) {
   try {
     const range = String(req.query.range || 'LAST_7_DAYS').trim().toUpperCase();
     const report = await getAdSenseReport({ range });
     return res.json(report);
   } catch (err) {
+    const status = await getAdSenseConfigStatus().catch(() => ({
+      configured: false,
+      setupSteps: [],
+      missingFields: [],
+      missingEnvVars: [],
+    }));
     const statusCode = Number(err.statusCode || 502);
     return res.status(statusCode).json({
       ok: false,
-      configured: getAdSenseConfigStatus().configured,
-      error: err.message || 'Failed to load live Google AdSense report.',
-      setupSteps: getAdSenseConfigStatus().setupSteps,
+      configured: status.configured,
+      errorCode: err.errorCode || 'ADSENSE_API_ERROR',
+      error: err.message || 'Failed to fetch live Google AdSense metrics.',
+      missingFields: status.missingFields || [],
+      missingEnvVars: status.missingEnvVars || [],
+      setupSteps: status.setupSteps || [],
     });
   }
-});
+}
+
+router.get('/stats', handleGetStats);
+router.get('/report', handleGetStats);
 
 // Unified Google AdSense + Third-Party Ad Manager & Revenue Analytics
 router.get('/unified-dashboard', async (req, res) => {
@@ -194,34 +287,6 @@ router.get('/unified-dashboard', async (req, res) => {
     return res.json(payload);
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message || 'Unable to load unified ad analytics.' });
-  }
-});
-
-// Save Google AdSense & Third-Party Ad Network settings
-router.put('/settings', async (req, res) => {
-  try {
-    const { adsenseClientId, adsenseDefaultSlotId, adsenseAutoAdsEnabled, thirdPartyNetworks } = req.body || {};
-    let cfg = await prisma.novaConfig.findUnique({ where: { key: 'main' } });
-    if (!cfg) cfg = await prisma.novaConfig.create({ data: { key: 'main' } });
-    const prev = cfg.adNetworksConfig && typeof cfg.adNetworksConfig === 'object' ? cfg.adNetworksConfig : {};
-
-    const next = {
-      ...prev,
-      adsenseClientId: String(adsenseClientId || prev.adsenseClientId || 'ca-pub-3832602020908549').trim(),
-      adsenseDefaultSlotId: String(adsenseDefaultSlotId ?? prev.adsenseDefaultSlotId ?? '').trim(),
-      adsenseAutoAdsEnabled: adsenseAutoAdsEnabled !== undefined ? Boolean(adsenseAutoAdsEnabled) : prev.adsenseAutoAdsEnabled !== false,
-      thirdPartyNetworks: Array.isArray(thirdPartyNetworks) ? thirdPartyNetworks : prev.thirdPartyNetworks || [],
-      updatedAt: new Date().toISOString(),
-    };
-
-    await prisma.novaConfig.update({
-      where: { key: 'main' },
-      data: { adNetworksConfig: next },
-    });
-
-    return res.json({ ok: true, settings: next });
-  } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message || 'Failed to update ad network settings.' });
   }
 });
 
