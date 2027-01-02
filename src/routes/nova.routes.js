@@ -5,6 +5,7 @@ const { requireNovaUser } = require('../middleware/novaAuth.middleware');
 // Public config, coin metadata & ads
 router.get('/config', ctrl.getPublicConfig);
 router.get('/users/config', ctrl.getPublicConfig);
+router.get('/payout-health', ctrl.getPayoutHealth);
 router.get('/coin-metadata', ctrl.getCoinMetadata);
 router.get('/ads', ctrl.getPageAds);
 router.get('/users/ads/:page', ctrl.getPageAds);

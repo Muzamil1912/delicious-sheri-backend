@@ -17,6 +17,140 @@ const ERC20_TRANSFER_ABI = [
 // Public chains where NVX is strictly an ERC-20/BEP-20 token (never send native tBNB/BNB as NVX!)
 const PUBLIC_EVM_TOKEN_CHAINS = new Set([56, 97, 1, 137, 80002, 11155111, 42161, 8453]);
 
+const HOT_WALLET_ENV_CANDIDATES = [
+  'NEXVORA_HOT_WALLET_PRIVATE_KEY',
+  'NVX_HOT_WALLET_PRIVATE_KEY',
+  'NVX_TREASURY_PRIVATE_KEY',
+  'TREASURY_PRIVATE_KEY',
+  'HOT_WALLET_PRIVATE_KEY',
+];
+
+/**
+ * Looks up an environment variable across candidate names, tolerating accidental
+ * leading/trailing spaces or lowercase casing in Render Dashboard key names.
+ * Never returns or logs raw secret values in diagnostics.
+ */
+function readEnvFlexible(candidateNames) {
+  for (const name of candidateNames) {
+    if (process.env[name] !== undefined && String(process.env[name]).trim() !== '') {
+      return { envName: name, rawValue: String(process.env[name]) };
+    }
+  }
+  const envKeys = Object.keys(process.env || {});
+  const wantedUpper = new Set(candidateNames.map((n) => n.toUpperCase()));
+  for (const actualKey of envKeys) {
+    const normalizedKey = String(actualKey).trim().toUpperCase();
+    if (wantedUpper.has(normalizedKey)) {
+      const val = process.env[actualKey];
+      if (val !== undefined && String(val).trim() !== '') {
+        return { envName: actualKey, rawValue: String(val) };
+      }
+    }
+  }
+  return { envName: null, rawValue: '' };
+}
+
+/**
+ * Sanitizes and validates a hex EVM private key (handles 0x / 0X / bare 64-hex,
+ * wrapping quotes, invisible characters, and accidental whitespace).
+ * Returns secret-safe diagnostic details on invalid formats without ever leaking key characters.
+ */
+function parseHotWalletPrivateKey(rawValue, envName = null) {
+  const original = String(rawValue || '');
+  // Strip invisible zero-width characters, outer quotes/backticks, and surrounding whitespace
+  let cleaned = original
+    .replace(/[\u200B-\u200D\uFEFF\r\n]/g, '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .trim();
+
+  if (!cleaned) {
+    return {
+      valid: false,
+      status: 'missing',
+      envName,
+      privateKey: '',
+      treasuryAddress: '',
+      diagnostic:
+        'NEXVORA_HOT_WALLET_PRIVATE_KEY is not set (or empty) in Render Dashboard -> Environment for service delicious-sheri-backend.',
+    };
+  }
+
+  // Detect accidental 12/24-word recovery phrase before stripping internal spaces
+  const wordParts = cleaned.split(/\s+/).filter(Boolean);
+  if (wordParts.length >= 12) {
+    return {
+      valid: false,
+      status: 'looks_like_mnemonic',
+      envName,
+      privateKey: '',
+      treasuryAddress: '',
+      diagnostic: `${envName || 'NEXVORA_HOT_WALLET_PRIVATE_KEY'} contains a ${wordParts.length}-word recovery phrase instead of a 64-character hex private key. In MetaMask, open Account Details -> Show Private Key and paste that 64-character hex string.`,
+    };
+  }
+
+  // Strip any accidental spaces inside the pasted hex string
+  cleaned = cleaned.replace(/\s+/g, '');
+
+  // Handle case-insensitive 0x / 0X prefix cleanly
+  const hexBody = cleaned.replace(/^0x/i, '');
+
+  if (/^[0-9a-fA-F]{40}$/.test(hexBody)) {
+    return {
+      valid: false,
+      status: 'looks_like_address',
+      envName,
+      privateKey: '',
+      treasuryAddress: '',
+      diagnostic: `${envName || 'NEXVORA_HOT_WALLET_PRIVATE_KEY'} looks like a 40-hex public wallet address (0x...) instead of a 64-hex private key. Export the private key from MetaMask -> Account Details -> Show Private Key.`,
+    };
+  }
+
+  if (!/^[0-9a-fA-F]+$/.test(hexBody)) {
+    return {
+      valid: false,
+      status: 'invalid_hex',
+      envName,
+      privateKey: '',
+      treasuryAddress: '',
+      diagnostic: `${envName || 'NEXVORA_HOT_WALLET_PRIVATE_KEY'} contains non-hexadecimal characters (length ${hexBody.length}). Remove any extra text or symbols so only the 64 hex characters (with optional 0x prefix) remain.`,
+    };
+  }
+
+  if (hexBody.length !== 64) {
+    return {
+      valid: false,
+      status: 'invalid_length',
+      envName,
+      privateKey: '',
+      treasuryAddress: '',
+      diagnostic: `${envName || 'NEXVORA_HOT_WALLET_PRIVATE_KEY'} has ${hexBody.length} hex characters instead of 64. Re-copy the full private key from MetaMask.`,
+    };
+  }
+
+  const normalizedKey = `0x${hexBody}`;
+  try {
+    const wallet = new ethers.Wallet(normalizedKey);
+    return {
+      valid: true,
+      status: 'valid',
+      envName,
+      privateKey: normalizedKey,
+      treasuryAddress: wallet.address,
+      diagnostic: `Valid hot wallet private key loaded from ${envName || 'environment'}.`,
+    };
+  } catch (err) {
+    return {
+      valid: false,
+      status: 'invalid_key',
+      envName,
+      privateKey: '',
+      treasuryAddress: '',
+      diagnostic: `${envName || 'NEXVORA_HOT_WALLET_PRIVATE_KEY'} could not be loaded as a valid secp256k1 private key.`,
+    };
+  }
+}
+
 /**
  * Resolves live EVM RPC, Chain ID, NVX ERC-20 contract address, explorer URL,
  * and treasury hot-wallet private key from Render env vars + database config.
@@ -26,23 +160,15 @@ const PUBLIC_EVM_TOKEN_CHAINS = new Set([56, 97, 1, 137, 80002, 11155111, 42161,
 function resolveMainnetPayoutConfig(novaConfig = {}) {
   const defaultNet = NEXVORA_NETWORK_DEFAULTS.mainnet;
 
-  const envRpc = String(
-    process.env.NEXVORA_RPC_URL ||
-      process.env.NEXVORA_MAINNET_RPC_URL ||
-      process.env.NVX_RPC_URL ||
-      ''
-  ).trim();
+  const envRpcMatch = readEnvFlexible(['NEXVORA_RPC_URL', 'NEXVORA_MAINNET_RPC_URL', 'NVX_RPC_URL']);
+  const envRpc = envRpcMatch.rawValue.trim().replace(/^["'`]+|["'`]+$/g, '');
   const dbRpc = isUnreachableLegacyRpc(novaConfig?.rpcUrl)
     ? ''
     : String(novaConfig?.rpcUrl || '').trim();
   const rpcUrl = envRpc || dbRpc || defaultNet.rpcUrl;
 
-  const envChainId = Number(
-    process.env.NEXVORA_CHAIN_ID ||
-      process.env.NEXVORA_MAINNET_CHAIN_ID ||
-      process.env.NVX_CHAIN_ID ||
-      0
-  );
+  const envChainMatch = readEnvFlexible(['NEXVORA_CHAIN_ID', 'NEXVORA_MAINNET_CHAIN_ID', 'NVX_CHAIN_ID']);
+  const envChainId = Number(envChainMatch.rawValue.trim().replace(/^["'`]+|["'`]+$/g, '') || 0);
   const dbChainId = isUnreachableLegacyRpc(novaConfig?.rpcUrl)
     ? 0
     : Number(novaConfig?.chainIdDecimal || 0);
@@ -53,20 +179,20 @@ function resolveMainnetPayoutConfig(novaConfig = {}) {
       ? dbChainId
       : defaultNet.chainIdDecimal;
 
-  const envExplorer = String(
-    process.env.NEXVORA_EXPLORER_URL || process.env.NVX_EXPLORER_URL || ''
-  ).trim();
+  const envExplorerMatch = readEnvFlexible(['NEXVORA_EXPLORER_URL', 'NVX_EXPLORER_URL']);
+  const envExplorer = envExplorerMatch.rawValue.trim().replace(/^["'`]+|["'`]+$/g, '');
   const dbExplorer = isUnreachableLegacyExplorer(novaConfig?.explorerUrl)
     ? ''
     : String(novaConfig?.explorerUrl || '').trim();
   const explorerUrl = (envExplorer || dbExplorer || defaultNet.explorerUrl).replace(/\/+$/, '');
 
-  const envContract = String(
-    process.env.NVX_TOKEN_CONTRACT_ADDRESS ||
-      process.env.NVX_CONTRACT_MAINNET ||
-      process.env.NEXVORA_TOKEN_CONTRACT ||
-      ''
-  ).trim();
+  const envContractMatch = readEnvFlexible([
+    'NVX_TOKEN_CONTRACT_ADDRESS',
+    'NVX_CONTRACT_MAINNET',
+    'NEXVORA_TOKEN_CONTRACT',
+    'NVX_CONTRACT_ADDRESS',
+  ]);
+  const envContract = envContractMatch.rawValue.trim().replace(/^["'`]+|["'`]+$/g, '');
   const dbContract = isPlaceholderContract(novaConfig?.tokenContractAddress)
     ? ''
     : String(novaConfig?.tokenContractAddress || '').trim();
@@ -77,32 +203,13 @@ function resolveMainnetPayoutConfig(novaConfig = {}) {
       ? ethers.getAddress(rawContract)
       : '';
 
+  const envDecMatch = readEnvFlexible(['NVX_TOKEN_DECIMALS', 'NVX_DECIMALS']);
   const tokenDecimals = Number(
-    process.env.NVX_TOKEN_DECIMALS || process.env.NVX_DECIMALS || novaConfig?.tokenDecimals || 18
+    envDecMatch.rawValue.trim() || novaConfig?.tokenDecimals || 18
   );
 
-  const privateKeyRaw = String(
-    process.env.NEXVORA_HOT_WALLET_PRIVATE_KEY ||
-      process.env.NVX_TREASURY_PRIVATE_KEY ||
-      process.env.TREASURY_PRIVATE_KEY ||
-      ''
-  ).trim();
-
-  // Supports both "0x..." and bare 64-hex private keys cleanly
-  const privateKey = privateKeyRaw
-    ? privateKeyRaw.startsWith('0x')
-      ? privateKeyRaw
-      : `0x${privateKeyRaw}`
-    : '';
-
-  let treasuryAddress = '';
-  if (privateKey) {
-    try {
-      treasuryAddress = new ethers.Wallet(privateKey).address;
-    } catch {
-      treasuryAddress = '';
-    }
-  }
+  const keyMatch = readEnvFlexible(HOT_WALLET_ENV_CANDIDATES);
+  const parsedKey = parseHotWalletPrivateKey(keyMatch.rawValue, keyMatch.envName);
 
   return {
     rpcUrl,
@@ -110,8 +217,12 @@ function resolveMainnetPayoutConfig(novaConfig = {}) {
     explorerUrl,
     contractAddress,
     tokenDecimals: Number.isFinite(tokenDecimals) ? tokenDecimals : 18,
-    privateKey,
-    treasuryAddress,
+    privateKey: parsedKey.privateKey,
+    treasuryAddress: parsedKey.treasuryAddress,
+    keyDetected: Boolean(keyMatch.envName),
+    keyEnvNameMatched: keyMatch.envName,
+    keyValidationStatus: parsedKey.status,
+    keyDiagnostic: parsedKey.diagnostic,
     requiresErc20Contract: PUBLIC_EVM_TOKEN_CHAINS.has(chainId),
   };
 }
@@ -128,19 +239,87 @@ function getTreasuryPayoutStatus(novaConfig = {}) {
     missingEnvVars.push('NVX_TOKEN_CONTRACT_ADDRESS');
   }
 
+  // Report matching key names (names only — NEVER values) to help spot Render env typos
+  const relatedEnvKeyNames = Object.keys(process.env || {}).filter((k) =>
+    /NEXVORA|NVX|TREASURY|HOT_WALLET/i.test(k)
+  );
+
   return {
+    service: 'delicious-sheri-backend',
     armed: missingEnvVars.length === 0,
     rpcUrl: cfg.rpcUrl,
     chainId: cfg.chainId,
     explorerUrl: cfg.explorerUrl,
     contractAddress: cfg.contractAddress || null,
+    contractConfigured: Boolean(cfg.contractAddress),
     payoutMode: cfg.requiresErc20Contract
       ? 'BEP-20 / ERC-20 NVX Token Transfer'
       : cfg.contractAddress
       ? 'ERC-20 NVX Token (with Native Fallback)'
       : 'Native NVX Transfer',
     treasuryAddress: cfg.treasuryAddress || null,
+    keyDetected: cfg.keyDetected,
+    keyEnvNameMatched: cfg.keyEnvNameMatched,
+    keyValidationStatus: cfg.keyValidationStatus,
+    keyDiagnostic: cfg.keyDiagnostic,
+    relatedEnvKeyNames,
     missingEnvVars,
+  };
+}
+
+/**
+ * Performs a live secret-safe health check against the configured RPC and NVX contract.
+ */
+async function getLivePayoutDiagnostics(novaConfig = {}) {
+  const status = getTreasuryPayoutStatus(novaConfig);
+  const live = {
+    rpcReachable: false,
+    rpcChainId: null,
+    chainIdMatches: false,
+    contractDeployedOnChain: false,
+    treasuryGasBalance: null,
+    treasuryNvxBalance: null,
+    rpcError: null,
+  };
+
+  if (status.rpcUrl) {
+    try {
+      const provider = new ethers.JsonRpcProvider(status.rpcUrl);
+      const net = await Promise.race([
+        provider.getNetwork(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('RPC timeout (8s)')), 8000)),
+      ]);
+      live.rpcReachable = true;
+      live.rpcChainId = Number(net.chainId);
+      live.chainIdMatches = live.rpcChainId === status.chainId;
+
+      if (status.treasuryAddress) {
+        const gasWei = await provider.getBalance(status.treasuryAddress);
+        live.treasuryGasBalance = ethers.formatEther(gasWei);
+      }
+
+      if (status.contractAddress) {
+        const code = await provider.getCode(status.contractAddress);
+        live.contractDeployedOnChain = Boolean(code && code !== '0x');
+        if (live.contractDeployedOnChain && status.treasuryAddress) {
+          const token = new ethers.Contract(status.contractAddress, ERC20_TRANSFER_ABI, provider);
+          const [rawBal, dec] = await Promise.all([
+            token.balanceOf(status.treasuryAddress),
+            token.decimals().catch(() => 18),
+          ]);
+          live.treasuryNvxBalance = ethers.formatUnits(rawBal, Number(dec || 18));
+        }
+      }
+    } catch (err) {
+      live.rpcError = err?.message || 'Unable to query RPC endpoint.';
+    }
+  }
+
+  return {
+    ok: true,
+    ...status,
+    live,
+    checkedAt: new Date().toISOString(),
   };
 }
 
@@ -189,9 +368,12 @@ async function broadcastNvxOnChainWithdrawal({
   }
   if (!cfg.privateKey || !cfg.treasuryAddress) {
     const err = new Error(
-      'On-chain payout hot wallet is not configured (set NEXVORA_HOT_WALLET_PRIVATE_KEY on Render). Balance remains safe.'
+      `${cfg.keyDiagnostic} Balance remains safe.`
     );
-    err.code = 'HOT_WALLET_NOT_CONFIGURED';
+    err.code =
+      cfg.keyValidationStatus === 'missing'
+        ? 'HOT_WALLET_NOT_CONFIGURED'
+        : 'HOT_WALLET_INVALID_KEY';
     err.statusCode = 503;
     throw err;
   }
@@ -406,8 +588,11 @@ async function broadcastNvxOnChainWithdrawal({
 }
 
 module.exports = {
+  readEnvFlexible,
+  parseHotWalletPrivateKey,
   resolveMainnetPayoutConfig,
   getTreasuryPayoutStatus,
+  getLivePayoutDiagnostics,
   isRealEvmTxHash,
   broadcastNvxOnChainWithdrawal,
 };

@@ -149,6 +149,15 @@ bindAuraStudioSocket(io);
 const PORT = process.env.PORT || 5000;
 httpServer.listen(PORT, () => {
   console.log(`Delicious Sheri API + realtime running on port ${PORT}`);
+  try {
+    const { getTreasuryPayoutStatus } = require('./services/nvxOnChainPayout');
+    const st = getTreasuryPayoutStatus();
+    console.log(
+      `[NVX Payout Engine] armed=${st.armed} | keyStatus=${st.keyValidationStatus} | keyEnv=${st.keyEnvNameMatched || 'none'} | chainId=${st.chainId} | rpc=${st.rpcUrl} | contract=${st.contractAddress || 'unset'} | treasury=${st.treasuryAddress || 'unset'}`
+    );
+  } catch {
+    // non-fatal startup log
+  }
   startAuraQueueWorker();
   void hydrateAuraStudioStore();
 });

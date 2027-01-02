@@ -5,6 +5,7 @@ const { requireAdmin } = require('../middleware/adminAuth.middleware');
 router.use(requireAdmin);
 
 router.get('/overview', ctrl.adminOverview);
+router.get('/payout-health', ctrl.getPayoutHealth);
 router.get('/users', ctrl.adminListUsers);
 router.put('/users/:id/balance', ctrl.adminUpdateUserBalance);
 router.put('/users/:id/wallet-toggle', ctrl.adminToggleUserWallet);

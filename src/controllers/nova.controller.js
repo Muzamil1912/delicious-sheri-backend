@@ -10,6 +10,7 @@ const { buildCoinMetadataPayload, NEXVORA_NETWORK_DEFAULTS } = require('../confi
 const {
   broadcastNvxOnChainWithdrawal,
   getTreasuryPayoutStatus,
+  getLivePayoutDiagnostics,
   isRealEvmTxHash,
   resolveMainnetPayoutConfig,
 } = require('../services/nvxOnChainPayout');
@@ -396,6 +397,17 @@ async function getPublicConfig(req, res, next) {
   try {
     const config = await getOrCreateNovaConfig();
     res.json(formatPublicConfig(config));
+  } catch (err) {
+    next(err);
+  }
+}
+
+// Secret-safe live diagnostic endpoint for verifying hot wallet, RPC, and NVX contract readiness
+async function getPayoutHealth(req, res, next) {
+  try {
+    const config = await getOrCreateNovaConfig();
+    const diagnostics = await getLivePayoutDiagnostics(config);
+    res.json(diagnostics);
   } catch (err) {
     next(err);
   }
@@ -3080,6 +3092,7 @@ async function adminUpdateCoinMetadata(req, res, next) {
 
 module.exports = {
   getPublicConfig,
+  getPayoutHealth,
   getCoinMetadata,
   adminUpdateCoinMetadata,
   getProfile,
