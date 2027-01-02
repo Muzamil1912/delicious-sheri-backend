@@ -481,6 +481,7 @@ model NovaConfig {
   basicMiningEnabled       Boolean  @default(true)
   adMiningEnabled          Boolean  @default(true)
   minWithdrawal            Float    @default(50)
+  autoWithdrawLimit        Float    @default(100)
   withdrawFee              Float    @default(0)
   platformAdRevenueUsd     Float    @default(0)
   platformAdDistributedUsd Float    @default(0)
@@ -539,6 +540,7 @@ model NovaAccount {
   attachedWallet        Json?
   activeBoosts          Json?
   adMiningOptIn         Boolean  @default(false)
+  showAdRewardsBox      Boolean  @default(true)
   adNotificationEnabled Boolean  @default(false)
   adOverlayEnabled      Boolean  @default(false)
   devicePermissionGranted Boolean @default(false)

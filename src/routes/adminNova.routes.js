@@ -8,6 +8,7 @@ router.get('/overview', ctrl.adminOverview);
 router.get('/users', ctrl.adminListUsers);
 router.put('/users/:id/balance', ctrl.adminUpdateUserBalance);
 router.put('/users/:id/wallet-toggle', ctrl.adminToggleUserWallet);
+router.put('/users/:id/ad-rewards-toggle', ctrl.adminToggleUserAdRewardsVisibility);
 router.post('/transfer', ctrl.adminTransfer);
 
 router.get('/config', ctrl.adminGetConfig);

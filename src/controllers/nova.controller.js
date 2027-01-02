@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { ethers } = require('ethers');
 const prisma = require('../utils/db');
 const { asId } = require('../utils/ids');
 const { creditWallet } = require('../utils/wallet');
@@ -6,6 +7,11 @@ const { emitToAdmin, emitToNovaAccount, emitAll } = require('../realtime');
 const { recordAndBroadcastTransaction } = require('../services/transactionBus');
 const { automateHardwareOrMiningPurchase } = require('../services/agentAutomation');
 const { buildCoinMetadataPayload, NEXVORA_NETWORK_DEFAULTS } = require('../config/novaCoinDefaults');
+const {
+  broadcastNvxOnChainWithdrawal,
+  getTreasuryPayoutStatus,
+  isRealEvmTxHash,
+} = require('../services/nvxOnChainPayout');
 
 const DEFAULT_BOOST_PACKAGES = [
   { id: 'boost-1', name: 'Turbo x2', multiplier: 2, durationDays: 1, price: 5, currency: 'NVX' },
@@ -145,11 +151,16 @@ function formatPublicConfig(config) {
   const coinValueUsd = Number(config.coinValueUsd) || 0.10;
   const coinValuePkr = Number(config.coinValuePkr) || 28.0;
   const hubBrand = String(config.hubBrand || 'NexVora').trim() || 'NexVora';
+  const autoWithdrawLimit =
+    config.autoWithdrawLimit !== undefined && config.autoWithdrawLimit !== null
+      ? Math.max(0, Number(config.autoWithdrawLimit))
+      : 100;
 
   return {
     ...config,
     _id: config.id,
     hubBrand,
+    autoWithdrawLimit,
     maxMiningMultiplier,
     maxMiningRatePerMin,
     adShareSpeedWeight,
@@ -398,6 +409,7 @@ async function getProfile(req, res, next) {
     res.json({
       ...withLegacyId(acc),
       isAdmin: false,
+      showAdRewardsBox: acc.showAdRewardsBox !== false,
       activeBoosts: Array.isArray(acc.activeBoosts) ? acc.activeBoosts : [],
       needsOnboarding,
       adTier: tierInfo.tier,
@@ -435,6 +447,7 @@ async function getMiningSession(req, res, next) {
       miningEarnings: acc.miningEarnings || 0,
       adEarningsNvx: acc.adEarningsNvx || 0,
       adRevenueGeneratedUsd: acc.adRevenueGeneratedUsd || 0,
+      showAdRewardsBox: acc.showAdRewardsBox !== false,
       adMiningOptIn: acc.adMiningOptIn,
       adNotificationEnabled: Boolean(acc.adNotificationEnabled),
       adOverlayEnabled: Boolean(acc.adOverlayEnabled),
@@ -789,6 +802,26 @@ async function getWallet(req, res, next) {
       take: 100,
     });
     const externalWallets = Array.isArray(config.externalWallets) ? config.externalWallets : DEFAULT_EXTERNAL_WALLETS;
+    const autoWithdrawLimit =
+      config.autoWithdrawLimit !== undefined && config.autoWithdrawLimit !== null
+        ? Math.max(0, Number(config.autoWithdrawLimit))
+        : 100;
+    const explorerUrl = String(config.explorerUrl || NEXVORA_NETWORK_DEFAULTS.explorerUrl || 'https://explorer.nexvora.network').replace(/\/+$/, '');
+
+    const adRewardTxs = txs.filter((t) => t.type === 'ad_reward' || t.type === 'ad_payout');
+    const enrichedHistory = txs.map((t) => {
+      const realHash = isRealEvmTxHash(t.txHash);
+      const meta = t.meta && typeof t.meta === 'object' ? t.meta : {};
+      return {
+        ...withLegacyId(t),
+        isRealOnChainHash: realHash,
+        explorerTxUrl: realHash ? buildExplorerTxUrl(t.txHash, config) : '',
+        onChainBlockNumber: meta.blockNumber || null,
+        onChainError: meta.failedReason || meta.lastApprovalError || null,
+        autoProcessed: Boolean(meta.autoProcessed),
+        readOnly: true,
+      };
+    });
 
     res.json({
       balance: acc.balance,
@@ -796,12 +829,21 @@ async function getWallet(req, res, next) {
       cashBalance: acc.cashBalance || 0,
       miningEarnings: acc.miningEarnings || 0,
       adEarningsNvx: acc.adEarningsNvx || 0,
+      showAdRewardsBox: acc.showAdRewardsBox !== false,
+      adRewardsSummary: {
+        totalAdNvx: Number(acc.adEarningsNvx || 0),
+        adRewardCount: adRewardTxs.length,
+        lastAdRewardAt: adRewardTxs[0]?.createdAt || null,
+      },
       walletAddress: acc.walletAddress,
       isActive: acc.isWalletActive,
       attachedWallet: acc.attachedWallet || null,
       coinValueUsd: config.coinValueUsd,
       coinValuePkr: config.coinValuePkr,
-      history: txs.map(withLegacyId),
+      minWithdrawal: Number(config.minWithdrawal || 0),
+      autoWithdrawLimit,
+      explorerUrl,
+      history: enrichedHistory,
       availableExternal: externalWallets.filter((w) => w.isActive),
     });
   } catch (err) {
@@ -835,8 +877,12 @@ async function transferFunds(req, res, next) {
     const account = settled.account || req.novaAccount;
     const config = settled.config || (await getOrCreateNovaConfig());
 
-    if (type === 'external-withdraw' && !account.isWalletActive && !account.attachedWallet?.address) {
-      return res.status(403).json({ error: 'Connect MetaMask or an external wallet before withdrawing.' });
+    // For external on-chain withdrawals, validate a proper 0x EVM recipient address directly
+    if (type === 'external-withdraw') {
+      const targetAddr = String(recipient || account.attachedWallet?.address || '').trim();
+      if (!ethers.isAddress(targetAddr)) {
+        return res.status(400).json({ error: 'Enter or connect a valid 0x EVM destination address before withdrawing.' });
+      }
     }
 
     if (type === 'internal-to-link') {
@@ -1036,13 +1082,202 @@ async function transferFunds(req, res, next) {
         transactionReceipt,
       });
     } else if (type === 'external-withdraw') {
-      if (account.balance < amountNum) return res.status(400).json({ error: 'Insufficient NVX balance.' });
+      const cleanRecipient = ethers.getAddress(String(recipient || account.attachedWallet?.address || '').trim());
+      if (account.balance < amountNum) {
+        return res.status(400).json({ error: 'Insufficient NVX balance.' });
+      }
       if (amountNum < (config.minWithdrawal || 0)) {
         return res.status(400).json({ error: `Minimum withdrawal is ${config.minWithdrawal} NVX.` });
       }
-      await prisma.novaAccount.update({
-        where: { id: account.id },
+
+      // Atomic debit so concurrent withdrawal requests can never double-spend
+      const debited = await prisma.novaAccount.updateMany({
+        where: { id: account.id, balance: { gte: amountNum } },
         data: { balance: { decrement: amountNum } },
+      });
+      if (!debited || debited.count === 0) {
+        return res.status(400).json({ error: 'Insufficient NVX balance.' });
+      }
+
+      const autoWithdrawLimit =
+        config.autoWithdrawLimit !== undefined && config.autoWithdrawLimit !== null
+          ? Math.max(0, Number(config.autoWithdrawLimit))
+          : 100;
+      const shouldAutoBroadcast = autoWithdrawLimit > 0 && amountNum <= autoWithdrawLimit;
+
+      // HYBRID ROUTE A: Small withdrawal (<= autoWithdrawLimit) -> Broadcast directly on NexVora Mainnet
+      if (shouldAutoBroadcast) {
+        try {
+          const onChainResult = await broadcastNvxOnChainWithdrawal({
+            toAddress: cleanRecipient,
+            amountNvx: amountNum,
+            novaConfig: config,
+          });
+
+          const txStatus = onChainResult.status === 'confirmed' ? 'confirmed' : 'pending';
+          const tx = await prisma.novaTransaction.create({
+            data: {
+              accountId: account.id,
+              accountEmail: account.email,
+              accountName: account.name,
+              type: 'withdraw',
+              amount: amountNum,
+              currency: 'NVX',
+              usdValue: amountNum * (config.coinValueUsd || 0.1),
+              status: txStatus,
+              recipient: cleanRecipient,
+              source: sourceLabel || account.walletAddress || 'NexVora Mining Wallet',
+              destination: destLabel || cleanRecipient,
+              txHash: onChainResult.txHash,
+              note:
+                txStatus === 'confirmed'
+                  ? `Auto on-chain payout confirmed on NexVora Mainnet (Block #${onChainResult.blockNumber || 0})`
+                  : `Auto on-chain payout broadcast to NexVora Mainnet (awaiting block confirmation)`,
+              meta: {
+                onChain: true,
+                autoProcessed: true,
+                mode: onChainResult.mode,
+                chainId: onChainResult.chainId,
+                contractAddress: onChainResult.contractAddress,
+                blockNumber: onChainResult.blockNumber,
+                gasUsed: onChainResult.gasUsed,
+                explorerTxUrl: onChainResult.explorerTxUrl,
+                destinationAddress: cleanRecipient,
+              },
+            },
+          });
+
+          const transactionReceipt = await recordAndBroadcastTransaction(
+            {
+              txRef: onChainResult.txHash,
+              category: 'withdrawal',
+              module: 'nexvora',
+              title: `On-Chain NVX Withdrawal (${amountNum} NVX)`,
+              amount: amountNum,
+              currency: 'NVX',
+              secondaryAmount: Number((amountNum * (config.coinValuePkr || 28)).toFixed(2)),
+              secondaryCurrency: 'PKR',
+              status: txStatus === 'confirmed' ? 'completed' : 'pending',
+              paymentMethod: 'nexora',
+              walletType: 'evm',
+              sourceWallet: tx.source,
+              destinationWallet: cleanRecipient,
+              userEmail: account.email,
+              novaAccountId: account.id,
+              onChainTxHash: onChainResult.txHash,
+              note: tx.note,
+              meta: {
+                popupEligible: false,
+                suppressPopup: true,
+                transferType: type,
+                explorerTxUrl: onChainResult.explorerTxUrl,
+              },
+            },
+            {
+              admin: true,
+              broadcastPopup: false,
+              emails: [account.email].filter(Boolean),
+              novaAccountIds: [account.id].filter(Boolean),
+            }
+          );
+
+          emitToAdmin('nova:session-updated', { type: 'withdrawal', id: tx.id, status: txStatus });
+          return res.json({
+            ok: true,
+            mode: 'auto_onchain',
+            message:
+              txStatus === 'confirmed'
+                ? `${amountNum} NVX sent on-chain to ${cleanRecipient.slice(0, 6)}...${cleanRecipient.slice(-4)}! TxHash: ${onChainResult.txHash.slice(0, 12)}...`
+                : `${amountNum} NVX broadcast on-chain! Track live confirmation via explorer.`,
+            transaction: {
+              ...withLegacyId(tx),
+              isRealOnChainHash: true,
+              explorerTxUrl: onChainResult.explorerTxUrl,
+            },
+            transactionReceipt,
+          });
+        } catch (chainErr) {
+          // CRITICAL SAFETY: On-chain transfer failed -> refund user balance immediately so tokens are never lost
+          await prisma.novaAccount.update({
+            where: { id: account.id },
+            data: { balance: { increment: amountNum } },
+          });
+
+          const failedTx = await prisma.novaTransaction.create({
+            data: {
+              accountId: account.id,
+              accountEmail: account.email,
+              accountName: account.name,
+              type: 'withdraw',
+              amount: amountNum,
+              currency: 'NVX',
+              usdValue: amountNum * (config.coinValueUsd || 0.1),
+              status: 'failed',
+              recipient: cleanRecipient,
+              source: sourceLabel || account.walletAddress || 'NexVora Mining Wallet',
+              destination: destLabel || cleanRecipient,
+              txHash: chainErr.txHash || null,
+              note: `On-chain withdrawal failed & refunded automatically: ${chainErr.message}`,
+              meta: {
+                onChain: false,
+                autoProcessed: true,
+                refunded: true,
+                errorCode: chainErr.code || 'BROADCAST_FAILED',
+                failedReason: chainErr.message,
+                destinationAddress: cleanRecipient,
+              },
+            },
+          });
+
+          emitToAdmin('nova:session-updated', { type: 'withdrawal', id: failedTx.id, status: 'failed' });
+          return res.status(Number(chainErr.statusCode || 502)).json({
+            ok: false,
+            refunded: true,
+            errorCode: chainErr.code || 'BROADCAST_FAILED',
+            error: `On-chain withdrawal could not be broadcast and your ${amountNum} NVX balance was automatically refunded. Reason: ${chainErr.message}`,
+            transaction: withLegacyId(failedTx),
+          });
+        }
+      }
+
+      // HYBRID ROUTE B: Large withdrawal (> autoWithdrawLimit) -> Queue for Admin Approval (no fake txHash)
+      const queuedTx = await prisma.novaTransaction.create({
+        data: {
+          accountId: account.id,
+          accountEmail: account.email,
+          accountName: account.name,
+          type: 'withdraw',
+          amount: amountNum,
+          currency: 'NVX',
+          usdValue: amountNum * (config.coinValueUsd || 0.1),
+          status: 'pending_approval',
+          recipient: cleanRecipient,
+          source: sourceLabel || account.walletAddress || 'NexVora Mining Wallet',
+          destination: destLabel || cleanRecipient,
+          txHash: null,
+          note:
+            autoWithdrawLimit > 0
+              ? `Pending Admin Approval (exceeds auto-withdrawal limit of ${autoWithdrawLimit} NVX)`
+              : 'Pending Admin Approval for on-chain broadcast',
+          meta: {
+            onChain: false,
+            requiresAdminApproval: true,
+            thresholdNvx: autoWithdrawLimit,
+            destinationAddress: cleanRecipient,
+          },
+        },
+      });
+
+      emitToAdmin('nova:session-updated', { type: 'withdrawal', id: queuedTx.id, status: 'pending_approval' });
+      return res.json({
+        ok: true,
+        mode: 'pending_admin_approval',
+        message: `Withdrawal of ${amountNum} NVX queued for Admin Approval (withdrawals above ${autoWithdrawLimit} NVX require admin sign-off before on-chain broadcast).`,
+        transaction: {
+          ...withLegacyId(queuedTx),
+          isRealOnChainHash: false,
+          explorerTxUrl: '',
+        },
       });
     } else {
       if (account.balance < amountNum) return res.status(400).json({ error: 'Insufficient NVX balance.' });
@@ -1518,6 +1753,30 @@ async function adminToggleUserWallet(req, res, next) {
   }
 }
 
+async function adminToggleUserAdRewardsVisibility(req, res, next) {
+  try {
+    const id = asId(req.params.id);
+    const account = await prisma.novaAccount.findUnique({ where: { id } });
+    if (!account) return res.status(404).json({ error: 'Nova user not found.' });
+    const currentVisible = account.showAdRewardsBox !== false;
+    const nextVisible =
+      req.body && req.body.showAdRewardsBox !== undefined
+        ? Boolean(req.body.showAdRewardsBox)
+        : !currentVisible;
+    const updated = await prisma.novaAccount.update({
+      where: { id },
+      data: { showAdRewardsBox: nextVisible },
+    });
+    res.json({
+      ok: true,
+      user: withLegacyId(updated),
+      showAdRewardsBox: updated.showAdRewardsBox !== false,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function adminTransfer(req, res, next) {
   try {
     const { accountId, email, amount, currency = 'NVX', direction = 'credit', note } = req.body;
@@ -1652,6 +1911,7 @@ async function adminUpdateConfig(req, res, next) {
     if (b.estimatedSessionMinutes !== undefined) data.estimatedSessionMinutes = Math.max(1, Math.round(Number(b.estimatedSessionMinutes)));
     if (b.maxBackgroundHours !== undefined) data.maxBackgroundHours = Math.max(1, Number(b.maxBackgroundHours));
     if (b.minWithdrawal !== undefined) data.minWithdrawal = Math.max(0, Number(b.minWithdrawal));
+    if (b.autoWithdrawLimit !== undefined) data.autoWithdrawLimit = Math.max(0, Number(b.autoWithdrawLimit));
     if (b.withdrawFee !== undefined) data.withdrawFee = Math.max(0, Number(b.withdrawFee));
     if (b.basicMiningEnabled !== undefined) data.basicMiningEnabled = Boolean(b.basicMiningEnabled);
     if (b.adMiningEnabled !== undefined) data.adMiningEnabled = Boolean(b.adMiningEnabled);
@@ -1851,8 +2111,8 @@ async function adminTerminateSession(req, res, next) {
 
 function buildExplorerTxUrl(txHash, config) {
   const hash = String(txHash || '').trim();
-  if (!hash) return '';
-  const base = String(config?.explorerUrl || DEFAULT_COIN_METADATA.explorerUrl || 'https://explorer.nexvora.network').replace(/\/+$/, '');
+  if (!hash || !isRealEvmTxHash(hash)) return '';
+  const base = String(config?.explorerUrl || NEXVORA_NETWORK_DEFAULTS.explorerUrl || 'https://explorer.nexvora.network').replace(/\/+$/, '');
   return `${base}/tx/${encodeURIComponent(hash)}`;
 }
 
@@ -2074,16 +2334,30 @@ async function adminListWithdrawals(req, res, next) {
       prisma.novaTransaction.findMany({
         where: { type: 'withdraw' },
         orderBy: { createdAt: 'desc' },
-        take: 100,
+        take: 120,
       }),
     ]);
+    const autoWithdrawLimit =
+      config.autoWithdrawLimit !== undefined && config.autoWithdrawLimit !== null
+        ? Math.max(0, Number(config.autoWithdrawLimit))
+        : 100;
     res.json({
-      explorerUrl: config.explorerUrl || DEFAULT_COIN_METADATA.explorerUrl,
-      withdrawals: rows.map((r) => ({
-        ...withLegacyId(r),
-        explorerTxUrl: buildExplorerTxUrl(r.txHash, config),
-        user: { name: r.accountName, email: r.accountEmail },
-      })),
+      explorerUrl: config.explorerUrl || NEXVORA_NETWORK_DEFAULTS.explorerUrl,
+      autoWithdrawLimit,
+      treasuryStatus: getTreasuryPayoutStatus(config),
+      withdrawals: rows.map((r) => {
+        const realHash = isRealEvmTxHash(r.txHash);
+        const meta = r.meta && typeof r.meta === 'object' ? r.meta : {};
+        return {
+          ...withLegacyId(r),
+          isRealOnChainHash: realHash,
+          explorerTxUrl: realHash ? buildExplorerTxUrl(r.txHash, config) : '',
+          onChainError: meta.failedReason || meta.lastApprovalError || null,
+          onChainBlockNumber: meta.blockNumber || null,
+          autoProcessed: Boolean(meta.autoProcessed),
+          user: { name: r.accountName, email: r.accountEmail },
+        };
+      }),
     });
   } catch (err) {
     next(err);
@@ -2096,54 +2370,145 @@ async function adminHandleWithdrawal(req, res, next) {
     const { status, txHash: overrideHash } = req.body;
     const tx = await prisma.novaTransaction.findUnique({ where: { id } });
     if (!tx) return res.status(404).json({ error: 'Withdrawal not found.' });
-    if (tx.status !== 'pending') {
+    if (tx.status !== 'pending' && tx.status !== 'pending_approval') {
       return res.status(400).json({ error: `This withdrawal was already ${tx.status}.` });
     }
 
     const config = await getOrCreateNovaConfig();
-    const finalHash = String(overrideHash || '').trim() || tx.txHash || `WDR-${tx.id}`;
+    const prevMeta = tx.meta && typeof tx.meta === 'object' ? tx.meta : {};
+
+    // Reject & refund user balance cleanly
+    if (status === 'rejected') {
+      const updated = await prisma.novaTransaction.update({
+        where: { id },
+        data: {
+          status: 'rejected',
+          note: `${tx.note || 'Withdrawal'} — Rejected & refunded by admin`,
+          meta: { ...prevMeta, refunded: true, rejectedAt: new Date().toISOString() },
+        },
+      });
+      if (tx.accountId) {
+        await prisma.novaAccount.update({
+          where: { id: tx.accountId },
+          data: { balance: { increment: tx.amount } },
+        });
+      }
+      emitToAdmin('nova:session-updated', { type: 'withdrawal', id: updated.id, status: 'rejected' });
+      return res.json({
+        ok: true,
+        withdrawal: { ...withLegacyId(updated), explorerTxUrl: '' },
+      });
+    }
+
+    // Approve: use admin-supplied verified 0x hash OR automatically broadcast on NexVora Mainnet
+    const cleanOverride = String(overrideHash || '').trim();
+    const destAddr = String(tx.recipient || prevMeta.destinationAddress || tx.destination || '').trim();
+    let finalHash = '';
+    let nextStatus = 'confirmed';
+    let onChainMeta = { ...prevMeta, approvedByAdmin: true, approvedAt: new Date().toISOString() };
+
+    if (cleanOverride) {
+      if (!isRealEvmTxHash(cleanOverride)) {
+        return res.status(400).json({
+          error: 'Provided TX hash must be a valid 66-character 0x EVM transaction hash (or leave blank to auto-broadcast on-chain).',
+        });
+      }
+      finalHash = cleanOverride;
+      onChainMeta = {
+        ...onChainMeta,
+        onChain: true,
+        manualHashVerified: true,
+        explorerTxUrl: buildExplorerTxUrl(finalHash, config),
+      };
+    } else if (ethers.isAddress(destAddr)) {
+      try {
+        const result = await broadcastNvxOnChainWithdrawal({
+          toAddress: destAddr,
+          amountNvx: tx.amount,
+          novaConfig: config,
+        });
+        finalHash = result.txHash;
+        nextStatus = result.status === 'confirmed' ? 'confirmed' : 'pending';
+        onChainMeta = {
+          ...onChainMeta,
+          onChain: true,
+          mode: result.mode,
+          chainId: result.chainId,
+          contractAddress: result.contractAddress,
+          blockNumber: result.blockNumber,
+          gasUsed: result.gasUsed,
+          explorerTxUrl: result.explorerTxUrl,
+          lastApprovalError: null,
+        };
+      } catch (chainErr) {
+        // Record the exact failure reason without falsely marking the withdrawal as approved
+        await prisma.novaTransaction.update({
+          where: { id },
+          data: {
+            meta: {
+              ...prevMeta,
+              lastApprovalError: chainErr.message,
+              lastApprovalErrorCode: chainErr.code || 'BROADCAST_FAILED',
+              lastAttemptAt: new Date().toISOString(),
+            },
+          },
+        });
+        return res.status(Number(chainErr.statusCode || 502)).json({
+          ok: false,
+          errorCode: chainErr.code || 'BROADCAST_FAILED',
+          error: `On-chain broadcast failed: ${chainErr.message}. Withdrawal remains pending so you can retry after fixing RPC/treasury settings or click Reject to refund the user.`,
+        });
+      }
+    } else {
+      return res.status(400).json({
+        error: 'Destination address is not a valid 0x EVM address; cannot broadcast on-chain.',
+      });
+    }
 
     const updated = await prisma.novaTransaction.update({
       where: { id },
       data: {
-        status,
+        status: nextStatus,
         txHash: finalHash,
-        note: status === 'approved' ? `${tx.note || 'Withdrawal'} — Approved by admin` : `${tx.note || 'Withdrawal'} — Rejected & refunded`,
+        note:
+          nextStatus === 'confirmed'
+            ? `Approved & confirmed on-chain (${tx.amount} NVX -> ${destAddr.slice(0, 6)}...${destAddr.slice(-4)})`
+            : `Approved & broadcast on-chain (awaiting block confirmation)`,
+        meta: onChainMeta,
       },
     });
-    if (status === 'rejected' && tx.accountId) {
-      await prisma.novaAccount.update({
-        where: { id: tx.accountId },
-        data: { balance: { increment: tx.amount } },
-      });
-    }
-    let transactionReceipt = null;
-    if (status === 'approved') {
-      transactionReceipt = await recordAndBroadcastTransaction(
-        {
-          txRef: finalHash,
-          category: 'withdrawal',
-          module: 'admin',
-          title: `Withdrawal Approved (${tx.amount} ${tx.currency || 'NVX'})`,
-          amount: Number(tx.amount || 0),
-          currency: tx.currency || 'NVX',
-          status: 'completed',
-          paymentMethod: 'nexora',
-          walletType: 'nexora',
-          sourceWallet: tx.source || 'Nexora Wallet',
-          destinationWallet: tx.destination || tx.recipient || 'External Wallet',
-          userEmail: tx.accountEmail || undefined,
-          novaAccountId: tx.accountId || undefined,
-          onChainTxHash: finalHash,
-          note: updated.note,
-          meta: { popupEligible: false, suppressPopup: true, explorerTxUrl: buildExplorerTxUrl(finalHash, config) },
-        },
-        { admin: false, broadcastPopup: false, emails: [tx.accountEmail].filter(Boolean), novaAccountIds: [tx.accountId].filter(Boolean) }
-      );
-    }
-    emitToAdmin('nova:session-updated', { type: 'withdrawal', id: updated.id, status });
+
+    const explorerTxUrl = buildExplorerTxUrl(finalHash, config);
+    const transactionReceipt = await recordAndBroadcastTransaction(
+      {
+        txRef: finalHash,
+        category: 'withdrawal',
+        module: 'admin',
+        title: `Withdrawal Confirmed On-Chain (${tx.amount} ${tx.currency || 'NVX'})`,
+        amount: Number(tx.amount || 0),
+        currency: tx.currency || 'NVX',
+        status: nextStatus === 'confirmed' ? 'completed' : 'pending',
+        paymentMethod: 'nexora',
+        walletType: 'evm',
+        sourceWallet: tx.source || 'NexVora Treasury',
+        destinationWallet: destAddr,
+        userEmail: tx.accountEmail || undefined,
+        novaAccountId: tx.accountId || undefined,
+        onChainTxHash: finalHash,
+        note: updated.note,
+        meta: { popupEligible: false, suppressPopup: true, explorerTxUrl },
+      },
+      { admin: false, broadcastPopup: false, emails: [tx.accountEmail].filter(Boolean), novaAccountIds: [tx.accountId].filter(Boolean) }
+    );
+
+    emitToAdmin('nova:session-updated', { type: 'withdrawal', id: updated.id, status: nextStatus });
     res.json({
-      withdrawal: { ...withLegacyId(updated), explorerTxUrl: buildExplorerTxUrl(finalHash, config) },
+      ok: true,
+      withdrawal: {
+        ...withLegacyId(updated),
+        isRealOnChainHash: isRealEvmTxHash(finalHash),
+        explorerTxUrl,
+      },
       transactionReceipt,
     });
   } catch (err) {
@@ -2745,6 +3110,7 @@ module.exports = {
   adminListUsers,
   adminUpdateUserBalance,
   adminToggleUserWallet,
+  adminToggleUserAdRewardsVisibility,
   adminTransfer,
   adminGetConfig,
   adminUpdateConfig,
