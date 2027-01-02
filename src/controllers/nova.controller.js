@@ -11,6 +11,7 @@ const {
   broadcastNvxOnChainWithdrawal,
   getTreasuryPayoutStatus,
   isRealEvmTxHash,
+  resolveMainnetPayoutConfig,
 } = require('../services/nvxOnChainPayout');
 
 const DEFAULT_BOOST_PACKAGES = [
@@ -806,7 +807,8 @@ async function getWallet(req, res, next) {
       config.autoWithdrawLimit !== undefined && config.autoWithdrawLimit !== null
         ? Math.max(0, Number(config.autoWithdrawLimit))
         : 100;
-    const explorerUrl = String(config.explorerUrl || NEXVORA_NETWORK_DEFAULTS.explorerUrl || 'https://explorer.nexvora.network').replace(/\/+$/, '');
+    const payoutCfg = resolveMainnetPayoutConfig(config);
+    const explorerUrl = payoutCfg.explorerUrl;
 
     const adRewardTxs = txs.filter((t) => t.type === 'ad_reward' || t.type === 'ad_payout');
     const enrichedHistory = txs.map((t) => {
@@ -2112,7 +2114,7 @@ async function adminTerminateSession(req, res, next) {
 function buildExplorerTxUrl(txHash, config) {
   const hash = String(txHash || '').trim();
   if (!hash || !isRealEvmTxHash(hash)) return '';
-  const base = String(config?.explorerUrl || NEXVORA_NETWORK_DEFAULTS.explorerUrl || 'https://explorer.nexvora.network').replace(/\/+$/, '');
+  const base = resolveMainnetPayoutConfig(config).explorerUrl;
   return `${base}/tx/${encodeURIComponent(hash)}`;
 }
 
@@ -2342,7 +2344,7 @@ async function adminListWithdrawals(req, res, next) {
         ? Math.max(0, Number(config.autoWithdrawLimit))
         : 100;
     res.json({
-      explorerUrl: config.explorerUrl || NEXVORA_NETWORK_DEFAULTS.explorerUrl,
+      explorerUrl: resolveMainnetPayoutConfig(config).explorerUrl,
       autoWithdrawLimit,
       treasuryStatus: getTreasuryPayoutStatus(config),
       withdrawals: rows.map((r) => {

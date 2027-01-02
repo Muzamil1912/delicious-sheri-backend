@@ -1,5 +1,11 @@
 const { ethers } = require('ethers');
-const { NEXVORA_NETWORK_DEFAULTS, buildExplorerTxUrl } = require('../config/nexvoraNetwork');
+const {
+  NEXVORA_NETWORK_DEFAULTS,
+  buildExplorerTxUrl,
+  isPlaceholderContract,
+  isUnreachableLegacyRpc,
+  isUnreachableLegacyExplorer,
+} = require('../config/nexvoraNetwork');
 
 const ERC20_TRANSFER_ABI = [
   'function transfer(address to, uint256 amount) returns (bool)',
@@ -8,51 +14,66 @@ const ERC20_TRANSFER_ABI = [
   'function symbol() view returns (string)',
 ];
 
-const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+// Public chains where NVX is strictly an ERC-20/BEP-20 token (never send native tBNB/BNB as NVX!)
+const PUBLIC_EVM_TOKEN_CHAINS = new Set([56, 97, 1, 137, 80002, 11155111, 42161, 8453]);
 
 /**
- * Resolves NexVora Mainnet RPC, contract, explorer, and treasury hot-wallet settings.
- * Strictly uses Mainnet settings (never mixes Testnet RPC/chainId for real withdrawals).
+ * Resolves live EVM RPC, Chain ID, NVX ERC-20 contract address, explorer URL,
+ * and treasury hot-wallet private key from Render env vars + database config.
+ * Automatically sanitizes old unreachable `rpc.nexvora.network` and placeholder `0x1111...` values.
+ * Accepts private keys both WITH ("0x...") and WITHOUT ("0x") prefix.
  */
 function resolveMainnetPayoutConfig(novaConfig = {}) {
-  const rpcUrl = String(
+  const defaultNet = NEXVORA_NETWORK_DEFAULTS.mainnet;
+
+  const envRpc = String(
     process.env.NEXVORA_RPC_URL ||
       process.env.NEXVORA_MAINNET_RPC_URL ||
       process.env.NVX_RPC_URL ||
-      novaConfig?.rpcUrl ||
-      NEXVORA_NETWORK_DEFAULTS.rpcUrl ||
       ''
   ).trim();
+  const dbRpc = isUnreachableLegacyRpc(novaConfig?.rpcUrl)
+    ? ''
+    : String(novaConfig?.rpcUrl || '').trim();
+  const rpcUrl = envRpc || dbRpc || defaultNet.rpcUrl;
 
-  const chainId = Number(
+  const envChainId = Number(
     process.env.NEXVORA_CHAIN_ID ||
       process.env.NEXVORA_MAINNET_CHAIN_ID ||
       process.env.NVX_CHAIN_ID ||
-      novaConfig?.chainIdDecimal ||
-      NEXVORA_NETWORK_DEFAULTS.chainIdDecimal ||
-      74890
+      0
   );
+  const dbChainId = isUnreachableLegacyRpc(novaConfig?.rpcUrl)
+    ? 0
+    : Number(novaConfig?.chainIdDecimal || 0);
+  const chainId =
+    Number.isInteger(envChainId) && envChainId > 0
+      ? envChainId
+      : Number.isInteger(dbChainId) && dbChainId > 0
+      ? dbChainId
+      : defaultNet.chainIdDecimal;
 
-  const explorerUrl = String(
-    process.env.NEXVORA_EXPLORER_URL ||
-      process.env.NVX_EXPLORER_URL ||
-      novaConfig?.explorerUrl ||
-      NEXVORA_NETWORK_DEFAULTS.explorerUrl ||
-      'https://explorer.nexvora.network'
-  )
-    .trim()
-    .replace(/\/+$/, '');
+  const envExplorer = String(
+    process.env.NEXVORA_EXPLORER_URL || process.env.NVX_EXPLORER_URL || ''
+  ).trim();
+  const dbExplorer = isUnreachableLegacyExplorer(novaConfig?.explorerUrl)
+    ? ''
+    : String(novaConfig?.explorerUrl || '').trim();
+  const explorerUrl = (envExplorer || dbExplorer || defaultNet.explorerUrl).replace(/\/+$/, '');
 
-  const rawContract = String(
+  const envContract = String(
     process.env.NVX_TOKEN_CONTRACT_ADDRESS ||
       process.env.NVX_CONTRACT_MAINNET ||
       process.env.NEXVORA_TOKEN_CONTRACT ||
-      novaConfig?.tokenContractAddress ||
       ''
   ).trim();
+  const dbContract = isPlaceholderContract(novaConfig?.tokenContractAddress)
+    ? ''
+    : String(novaConfig?.tokenContractAddress || '').trim();
+  const rawContract = !isPlaceholderContract(envContract) ? envContract : dbContract;
 
   const contractAddress =
-    rawContract && ethers.isAddress(rawContract) && rawContract !== ZERO_ADDRESS
+    rawContract && !isPlaceholderContract(rawContract) && ethers.isAddress(rawContract)
       ? ethers.getAddress(rawContract)
       : '';
 
@@ -67,6 +88,7 @@ function resolveMainnetPayoutConfig(novaConfig = {}) {
       ''
   ).trim();
 
+  // Supports both "0x..." and bare 64-hex private keys cleanly
   const privateKey = privateKeyRaw
     ? privateKeyRaw.startsWith('0x')
       ? privateKeyRaw
@@ -90,25 +112,33 @@ function resolveMainnetPayoutConfig(novaConfig = {}) {
     tokenDecimals: Number.isFinite(tokenDecimals) ? tokenDecimals : 18,
     privateKey,
     treasuryAddress,
+    requiresErc20Contract: PUBLIC_EVM_TOKEN_CHAINS.has(chainId),
   };
 }
 
 /**
- * Returns non-sensitive operational status of the NexVora Mainnet hot-wallet payout engine.
+ * Returns non-sensitive operational status of the on-chain payout engine.
  */
 function getTreasuryPayoutStatus(novaConfig = {}) {
   const cfg = resolveMainnetPayoutConfig(novaConfig);
   const missingEnvVars = [];
   if (!cfg.rpcUrl) missingEnvVars.push('NEXVORA_RPC_URL');
   if (!cfg.privateKey || !cfg.treasuryAddress) missingEnvVars.push('NEXVORA_HOT_WALLET_PRIVATE_KEY');
+  if (cfg.requiresErc20Contract && !cfg.contractAddress) {
+    missingEnvVars.push('NVX_TOKEN_CONTRACT_ADDRESS');
+  }
 
   return {
-    armed: Boolean(cfg.rpcUrl && cfg.privateKey && cfg.treasuryAddress),
+    armed: missingEnvVars.length === 0,
     rpcUrl: cfg.rpcUrl,
     chainId: cfg.chainId,
     explorerUrl: cfg.explorerUrl,
     contractAddress: cfg.contractAddress || null,
-    payoutMode: cfg.contractAddress ? 'ERC-20 NVX Token (with Native Fallback)' : 'Native NVX Transfer',
+    payoutMode: cfg.requiresErc20Contract
+      ? 'BEP-20 / ERC-20 NVX Token Transfer'
+      : cfg.contractAddress
+      ? 'ERC-20 NVX Token (with Native Fallback)'
+      : 'Native NVX Transfer',
     treasuryAddress: cfg.treasuryAddress || null,
     missingEnvVars,
   };
@@ -122,8 +152,8 @@ function isRealEvmTxHash(txHash) {
 }
 
 /**
- * Broadcasts a real NVX withdrawal on-chain on NexVora Mainnet from the configured
- * treasury/hot wallet to the user's destination 0x address and waits for confirmation.
+ * Broadcasts a real NVX withdrawal on-chain from the configured treasury hot wallet
+ * to the user's destination 0x address and waits for confirmation.
  */
 async function broadcastNvxOnChainWithdrawal({
   toAddress,
@@ -151,7 +181,7 @@ async function broadcastNvxOnChainWithdrawal({
   const cfg = resolveMainnetPayoutConfig(novaConfig);
   if (!cfg.rpcUrl) {
     const err = new Error(
-      'NexVora Mainnet RPC URL is not configured (set NEXVORA_RPC_URL on the backend). Withdrawal was not sent.'
+      'EVM RPC URL is not configured (set NEXVORA_RPC_URL on Render). Withdrawal was not sent.'
     );
     err.code = 'RPC_NOT_CONFIGURED';
     err.statusCode = 503;
@@ -159,9 +189,17 @@ async function broadcastNvxOnChainWithdrawal({
   }
   if (!cfg.privateKey || !cfg.treasuryAddress) {
     const err = new Error(
-      'On-chain payout hot wallet is not configured (set NEXVORA_HOT_WALLET_PRIVATE_KEY on the backend). Balance remains safe.'
+      'On-chain payout hot wallet is not configured (set NEXVORA_HOT_WALLET_PRIVATE_KEY on Render). Balance remains safe.'
     );
     err.code = 'HOT_WALLET_NOT_CONFIGURED';
+    err.statusCode = 503;
+    throw err;
+  }
+  if (cfg.requiresErc20Contract && !cfg.contractAddress) {
+    const err = new Error(
+      'NVX ERC-20 token contract address is not deployed/configured yet (set NVX_TOKEN_CONTRACT_ADDRESS on Render or deploy NVX via Admin Panel -> Nova Coin Config). Balance remains safe.'
+    );
+    err.code = 'CONTRACT_NOT_CONFIGURED';
     err.statusCode = 503;
     throw err;
   }
@@ -172,12 +210,12 @@ async function broadcastNvxOnChainWithdrawal({
     network = await Promise.race([
       provider.getNetwork(),
       new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('NexVora Mainnet RPC connection timed out.')), 12000)
+        setTimeout(() => reject(new Error('Blockchain RPC connection timed out.')), 12000)
       ),
     ]);
   } catch (rpcErr) {
     const err = new Error(
-      `Could not reach NexVora Mainnet RPC (${cfg.rpcUrl}): ${rpcErr.message || 'RPC unreachable'}`
+      `Could not reach RPC (${cfg.rpcUrl}): ${rpcErr.message || 'RPC unreachable'}`
     );
     err.code = 'RPC_UNREACHABLE';
     err.statusCode = 502;
@@ -187,7 +225,7 @@ async function broadcastNvxOnChainWithdrawal({
   const liveChainId = Number(network.chainId);
   if (cfg.chainId && liveChainId !== cfg.chainId) {
     const err = new Error(
-      `RPC Chain ID mismatch: expected NexVora Mainnet (${cfg.chainId}) but RPC returned Chain ID ${liveChainId}. Payout aborted to prevent wrong-network transfer.`
+      `RPC Chain ID mismatch: expected Chain ID ${cfg.chainId} but RPC returned Chain ID ${liveChainId}. Payout aborted to prevent wrong-network transfer.`
     );
     err.code = 'CHAIN_ID_MISMATCH';
     err.statusCode = 502;
@@ -198,30 +236,39 @@ async function broadcastNvxOnChainWithdrawal({
   const nonce = await provider.getTransactionCount(wallet.address, 'pending');
   const feeData = await provider
     .getFeeData()
-    .catch(() => ({ gasPrice: ethers.parseUnits('1.5', 'gwei'), maxFeePerGas: null, maxPriorityFeePerGas: null }));
+    .catch(() => ({
+      gasPrice: ethers.parseUnits('3', 'gwei'),
+      maxFeePerGas: null,
+      maxPriorityFeePerGas: null,
+    }));
 
   const buildGasOverrides = (estimatedGas) => {
-    const gasLimit = (estimatedGas * 120n) / 100n;
+    const gasLimit = (estimatedGas * 125n) / 100n;
     const overrides = { nonce, gasLimit };
-    if (feeData.maxFeePerGas && feeData.maxPriorityFeePerGas) {
-      overrides.maxPriorityFeePerGas = (feeData.maxPriorityFeePerGas * 110n) / 100n;
-      overrides.maxFeePerGas = (feeData.maxFeePerGas * 115n) / 100n;
-    } else if (feeData.gasPrice) {
-      overrides.gasPrice = (feeData.gasPrice * 110n) / 100n;
+    if (feeData.gasPrice) {
+      overrides.gasPrice = (feeData.gasPrice * 115n) / 100n;
+    } else if (feeData.maxFeePerGas && feeData.maxPriorityFeePerGas) {
+      overrides.maxPriorityFeePerGas = (feeData.maxPriorityFeePerGas * 115n) / 100n;
+      overrides.maxFeePerGas = (feeData.maxFeePerGas * 120n) / 100n;
     }
     return overrides;
   };
 
-  // Determine whether an ERC-20 NVX token contract is deployed on this Mainnet RPC
   let useErc20 = false;
   if (cfg.contractAddress) {
     const code = await provider.getCode(cfg.contractAddress).catch(() => '0x');
     if (code && code !== '0x') {
       useErc20 = true;
+    } else if (cfg.requiresErc20Contract) {
+      const err = new Error(
+        `No deployed smart contract found at ${cfg.contractAddress} on Chain ID ${liveChainId}. Verify NVX_TOKEN_CONTRACT_ADDRESS.`
+      );
+      err.code = 'CONTRACT_NOT_FOUND_ON_CHAIN';
+      err.statusCode = 502;
+      throw err;
     }
   }
 
-  // Format cleanly without scientific notation so ethers.parseUnits handles decimals safely
   const formattedAmt = numericAmount.toFixed(Math.min(8, cfg.tokenDecimals));
   let tx;
   let mode = 'native';
@@ -233,10 +280,23 @@ async function broadcastNvxOnChainWithdrawal({
       const decimals = Number(await token.decimals().catch(() => cfg.tokenDecimals));
       const amountWei = ethers.parseUnits(formattedAmt, decimals);
 
-      const treasuryTokenBal = await token.balanceOf(wallet.address);
+      const [treasuryTokenBal, treasuryGasBal] = await Promise.all([
+        token.balanceOf(wallet.address),
+        provider.getBalance(wallet.address),
+      ]);
+
+      if (treasuryGasBal === 0n) {
+        const err = new Error(
+          `Treasury wallet (${wallet.address}) has 0 gas coin (tBNB/BNB) to pay network gas fees. Fund it from the faucet first.`
+        );
+        err.code = 'INSUFFICIENT_TREASURY_GAS';
+        err.statusCode = 502;
+        throw err;
+      }
+
       if (treasuryTokenBal < amountWei) {
         const err = new Error(
-          `Treasury wallet has insufficient NVX ERC-20 balance to fulfill ${numericAmount} NVX withdrawal.`
+          `Treasury wallet (${wallet.address}) has insufficient NVX token balance to fulfill ${numericAmount} NVX withdrawal.`
         );
         err.code = 'INSUFFICIENT_TREASURY_BALANCE';
         err.statusCode = 502;
@@ -278,7 +338,6 @@ async function broadcastNvxOnChainWithdrawal({
 
   const explorerTxUrl = buildExplorerTxUrl(tx.hash, cfg.explorerUrl);
 
-  // Wait for 1 confirmation within timeout; if still mining, return real 0x txHash as pending confirmation
   try {
     const receipt = await Promise.race([
       tx.wait(1),
@@ -329,7 +388,6 @@ async function broadcastNvxOnChainWithdrawal({
     };
   } catch (waitErr) {
     if (waitErr.code === 'TX_REVERTED') throw waitErr;
-    // Broadcast succeeded with a real hash; confirmation polling errored transiently
     return {
       ok: true,
       status: 'pending',

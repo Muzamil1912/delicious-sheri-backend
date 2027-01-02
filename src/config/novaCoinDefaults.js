@@ -2,6 +2,9 @@ const {
   NEXVORA_NETWORK_DEFAULTS,
   parseChainIdDecimal,
   toHexChainId,
+  isPlaceholderContract,
+  isUnreachableLegacyRpc,
+  isUnreachableLegacyExplorer,
   buildAddEthereumChainParams,
 } = require('./nexvoraNetwork');
 
@@ -39,13 +42,20 @@ const NEXVORA_TOKEN_ABI = [
 ];
 
 const DEFAULT_COIN_METADATA = {
-  coinName: process.env.NVX_TOKEN_NAME || 'Nova Coin (NexVora)',
-  coinSymbol: NEXVORA_NETWORK_DEFAULTS.mainnet.nativeCurrency.symbol,
-  tokenDecimals: NEXVORA_NETWORK_DEFAULTS.mainnet.nativeCurrency.decimals,
+  coinName: process.env.NVX_TOKEN_NAME || 'NexVora',
+  coinSymbol: String(process.env.NVX_SYMBOL || 'NVX').trim().toUpperCase(),
+  tokenDecimals: Number(process.env.NVX_TOKEN_DECIMALS || process.env.NVX_DECIMALS || 18),
   totalSupply: process.env.NVX_TOTAL_SUPPLY || '10000000',
-  tokenStandard: process.env.NVX_TOKEN_STANDARD || 'NRC-20 / ERC-20',
-  tokenContractAddress: process.env.NVX_CONTRACT_MAINNET || '',
-  testnetContractAddress: process.env.NVX_CONTRACT_TESTNET || '',
+  tokenStandard: process.env.NVX_TOKEN_STANDARD || 'BEP-20 / ERC-20',
+  tokenContractAddress:
+    process.env.NVX_TOKEN_CONTRACT_ADDRESS ||
+    process.env.NVX_CONTRACT_MAINNET ||
+    process.env.NEXVORA_TOKEN_CONTRACT ||
+    '',
+  testnetContractAddress:
+    process.env.NVX_CONTRACT_TESTNET ||
+    process.env.NVX_TOKEN_CONTRACT_ADDRESS ||
+    '',
   networkName: NEXVORA_NETWORK_DEFAULTS.mainnet.networkName,
   chainIdDecimal: NEXVORA_NETWORK_DEFAULTS.mainnet.chainIdDecimal,
   chainIdHex: NEXVORA_NETWORK_DEFAULTS.mainnet.chainIdHex,
@@ -79,42 +89,102 @@ function buildCoinMetadataPayload(config) {
   const symbol = config?.coinSymbol || DEFAULT_COIN_METADATA.coinSymbol;
   const decimals = Number(config?.tokenDecimals ?? DEFAULT_COIN_METADATA.tokenDecimals);
 
-  const mainnetChainId = parseChainIdDecimal(config?.chainIdDecimal, DEFAULT_COIN_METADATA.chainIdDecimal);
-  const mainnetChainIdHex = config?.chainIdHex
-    ? String(config.chainIdHex).trim().toLowerCase()
-    : toHexChainId(mainnetChainId);
+  // Replace unreachable legacy custom RPC/chain stored in DB with active live BSC Testnet / env defaults
+  const dbRpcUnreachable = isUnreachableLegacyRpc(config?.rpcUrl);
+  const envRpcOverride = String(process.env.NEXVORA_RPC_URL || process.env.NVX_RPC_URL || '').trim();
+  const envChainOverride = parseChainIdDecimal(process.env.NEXVORA_CHAIN_ID || process.env.NVX_CHAIN_ID, 0);
+  const envExplorerOverride = String(process.env.NEXVORA_EXPLORER_URL || process.env.NVX_EXPLORER_URL || '').trim();
 
-  const testnetChainId = parseChainIdDecimal(config?.testnetChainIdDecimal, DEFAULT_COIN_METADATA.testnetChainIdDecimal);
-  const testnetChainIdHex = config?.testnetChainIdHex
-    ? String(config.testnetChainIdHex).trim().toLowerCase()
-    : toHexChainId(testnetChainId);
+  const resolvedMainnetChainId =
+    envChainOverride ||
+    (dbRpcUnreachable
+      ? DEFAULT_COIN_METADATA.chainIdDecimal
+      : parseChainIdDecimal(config?.chainIdDecimal, DEFAULT_COIN_METADATA.chainIdDecimal));
+  const resolvedMainnetHex = toHexChainId(resolvedMainnetChainId);
+
+  const resolvedMainnetRpc =
+    envRpcOverride ||
+    (dbRpcUnreachable ? DEFAULT_COIN_METADATA.rpcUrl : config?.rpcUrl || DEFAULT_COIN_METADATA.rpcUrl);
+
+  const resolvedMainnetExplorer =
+    envExplorerOverride ||
+    (isUnreachableLegacyExplorer(config?.explorerUrl)
+      ? DEFAULT_COIN_METADATA.explorerUrl
+      : config?.explorerUrl || DEFAULT_COIN_METADATA.explorerUrl);
+
+  const resolvedMainnetName =
+    dbRpcUnreachable
+      ? DEFAULT_COIN_METADATA.networkName
+      : config?.networkName || DEFAULT_COIN_METADATA.networkName;
+
+  const isBscTestnet = resolvedMainnetChainId === 97;
+  const isBscMainnet = resolvedMainnetChainId === 56;
+  const nativeSymbol = isBscTestnet
+    ? 'tBNB'
+    : isBscMainnet
+    ? 'BNB'
+    : NEXVORA_NETWORK_DEFAULTS.mainnet.nativeCurrency.symbol;
+  const nativeName = isBscTestnet
+    ? 'Testnet BNB'
+    : isBscMainnet
+    ? 'BNB'
+    : NEXVORA_NETWORK_DEFAULTS.mainnet.nativeCurrency.name;
+
+  const dbTestnetRpcUnreachable = isUnreachableLegacyRpc(config?.testnetRpcUrl);
+  const testnetChainId = dbTestnetRpcUnreachable
+    ? DEFAULT_COIN_METADATA.testnetChainIdDecimal
+    : parseChainIdDecimal(config?.testnetChainIdDecimal, DEFAULT_COIN_METADATA.testnetChainIdDecimal);
+  const testnetChainIdHex = toHexChainId(testnetChainId);
 
   const network = {
-    name: config?.networkName || DEFAULT_COIN_METADATA.networkName,
-    chainId: mainnetChainId,
-    chainIdHex: mainnetChainIdHex,
-    rpcUrl: config?.rpcUrl || DEFAULT_COIN_METADATA.rpcUrl,
-    explorerUrl: config?.explorerUrl || DEFAULT_COIN_METADATA.explorerUrl,
+    name: resolvedMainnetName,
+    chainId: resolvedMainnetChainId,
+    chainIdHex: resolvedMainnetHex,
+    rpcUrl: resolvedMainnetRpc,
+    explorerUrl: resolvedMainnetExplorer,
     nativeCurrency: {
-      name: NEXVORA_NETWORK_DEFAULTS.mainnet.nativeCurrency.name,
-      symbol,
-      decimals,
+      name: nativeName,
+      symbol: nativeSymbol,
+      decimals: 18,
     },
   };
 
   const testnet = {
-    name: config?.testnetNetworkName || DEFAULT_COIN_METADATA.testnetNetworkName,
+    name: dbTestnetRpcUnreachable
+      ? DEFAULT_COIN_METADATA.testnetNetworkName
+      : config?.testnetNetworkName || DEFAULT_COIN_METADATA.testnetNetworkName,
     chainId: testnetChainId,
     chainIdHex: testnetChainIdHex,
-    rpcUrl: config?.testnetRpcUrl || DEFAULT_COIN_METADATA.testnetRpcUrl,
-    explorerUrl: config?.testnetExplorerUrl || DEFAULT_COIN_METADATA.testnetExplorerUrl,
+    rpcUrl: dbTestnetRpcUnreachable
+      ? DEFAULT_COIN_METADATA.testnetRpcUrl
+      : config?.testnetRpcUrl || DEFAULT_COIN_METADATA.testnetRpcUrl,
+    explorerUrl: isUnreachableLegacyExplorer(config?.testnetExplorerUrl)
+      ? DEFAULT_COIN_METADATA.testnetExplorerUrl
+      : config?.testnetExplorerUrl || DEFAULT_COIN_METADATA.testnetExplorerUrl,
     faucetUrl: NEXVORA_NETWORK_DEFAULTS.testnet.faucetUrl,
     nativeCurrency: {
-      name: NEXVORA_NETWORK_DEFAULTS.testnet.nativeCurrency.name,
-      symbol: `t${symbol}`,
-      decimals,
+      name: 'Testnet BNB',
+      symbol: 'tBNB',
+      decimals: 18,
     },
   };
+
+  // Never serve placeholder 0x1111...1111 contract address to MetaMask or payout services
+  const envContract = String(
+    process.env.NVX_TOKEN_CONTRACT_ADDRESS ||
+      process.env.NVX_CONTRACT_MAINNET ||
+      process.env.NEXVORA_TOKEN_CONTRACT ||
+      ''
+  ).trim();
+  const dbContract = isPlaceholderContract(config?.tokenContractAddress)
+    ? ''
+    : String(config?.tokenContractAddress || '').trim();
+  const resolvedContract = !isPlaceholderContract(envContract) ? envContract : dbContract;
+
+  const dbTestnetContract = isPlaceholderContract(config?.testnetContractAddress)
+    ? ''
+    : String(config?.testnetContractAddress || '').trim();
+  const resolvedTestnetContract = dbTestnetContract || resolvedContract;
 
   return {
     tokenName: config?.coinName || DEFAULT_COIN_METADATA.coinName,
@@ -122,8 +192,8 @@ function buildCoinMetadataPayload(config) {
     decimals,
     totalSupply: DEFAULT_COIN_METADATA.totalSupply,
     tokenStandard: config?.tokenStandard || DEFAULT_COIN_METADATA.tokenStandard,
-    contractAddress: config?.tokenContractAddress || DEFAULT_COIN_METADATA.tokenContractAddress,
-    testnetContractAddress: config?.testnetContractAddress || DEFAULT_COIN_METADATA.testnetContractAddress,
+    contractAddress: resolvedContract,
+    testnetContractAddress: resolvedTestnetContract,
     logoUrl: config?.logoUrl || DEFAULT_COIN_METADATA.logoUrl,
     websiteUrl: DEFAULT_COIN_METADATA.websiteUrl,
     coinValueUsd: Number(config?.coinValueUsd) || 0.1,
